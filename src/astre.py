@@ -1,186 +1,128 @@
-"""
-Classes des objets de la simulation (Levy) : Astre (classe abstraite) et AstreFixe (orbite circulaire).
+"""Astres et physique (membre A).
 
-Documentation officielle :
-    numpy : https://numpy.org/doc/stable/reference/
-    classes abstraites (abc) : https://docs.python.org/3/library/abc.html
-    pandas Series.get (lecture d'une ligne du CSV) : https://pandas.pydata.org/docs/reference/api/pandas.Series.get.html
+Contient les formules physiques (gravitation de Newton, Velocity Verlet, Kepler)
+et les classes Astre (abstraite), AstreFixe et Projectile.
+Unités : distances en UA, temps en jours, masses en masses solaires.
+Positions et vitesses sont des tableaux numpy de forme (3,) : (x, y, z).
+Avec z = 0 et des inclinaisons nulles, on retrouve exactement la simulation 2D.
+Ce fichier n'importe aucun autre fichier du projet.
 """
+
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
+from typing import Any, Callable, Mapping
 
 import numpy as np
 
-#Constante gravitationnelle convertie dans les unités du programme : UA³ / (masse terrestre · jour²) ≈ 8,888e-10
-G_SI = 6.67430e-11          # m³ / (kg · s²)
-MT_EN_KG = 5.9722e24        # masse terrestre en kg
-JOUR_EN_S = 86400.0         # jour en secondes
-UA_EN_M = 149597870700.0    # unité astronomique en mètres
-G = G_SI * MT_EN_KG * JOUR_EN_S ** 2 / UA_EN_M ** 3
+
+# ============================================================================
+# Physique : formules
+# ============================================================================
+
+G: float = 2.959e-4
+"""Constante gravitationnelle en UA³ / (M☉ · j²)."""
+
+DISTANCE_MIN: float = 1e-9
+"""Distance plancher (UA) pour éviter une division par zéro au centre d'un astre."""
 
 
-def en_booleen(valeur) -> bool:
-    """_summary_
+def acceleration(p: np.ndarray, P: np.ndarray, M: np.ndarray) -> np.ndarray:
+    """Accélération gravitationnelle subie au point ``p``.
+
+    a(p) = Σᵢ G · Mᵢ · (Pᵢ − p) / ‖Pᵢ − p‖³
 
     Args:
-        valeur (_type_): _description_
-
-    Raises:
-        ValueError: _description_
+        p: position du projectile, forme (3,).
+        P: positions des astres actifs, forme (k, 3).
+        M: masses des astres actifs, forme (k,).
 
     Returns:
-        bool: _description_
+        Le vecteur accélération (UA/j²), forme (3,). Vecteur nul si k = 0.
     """
-    #Convertit la valeur « actif » du CSV ou d'un formulaire en booléen.
-    #Attention : bool("false") vaut True en Python, d'où cette fonction.
-    #np.bool_ : le type booléen de numpy, que pandas donne quand il lit true/false dans le CSV
-    #https://numpy.org/doc/stable/reference/arrays.scalars.html#numpy.bool
-    if isinstance(valeur, (bool, np.bool_)):
-        return bool(valeur)
-    texte = str(valeur).strip().lower()
-    if texte in ("true", "vrai", "oui", "1", "1.0"):
-        return True
-    if texte in ("false", "faux", "non", "0", "0.0"):
-        return False
-    raise ValueError(f"« {valeur} » n'est pas une valeur valide pour actif (attendu true ou false)")
+    p = np.asarray(p, dtype=float)
+    P = np.asarray(P, dtype=float).reshape(-1, 3)
+    M = np.asarray(M, dtype=float).reshape(-1)
+    if M.size == 0:
+        return np.zeros(3)
+    delta = P - p                                   # (k, 3) : du projectile vers chaque astre
+    d = np.maximum(np.linalg.norm(delta, axis=1), DISTANCE_MIN)
+    return (G * M / d**3) @ delta                   # somme vectorisée sur les astres
 
 
-class Astre(ABC):
-    
-    #Classe abstraite commune aux astres fixes et aux projectiles.
+def pas_verlet(
+    p: np.ndarray,
+    v: np.ndarray,
+    dt: float,
+    t: float,
+    acc: Callable[[np.ndarray, float], np.ndarray],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Avance d'un pas de temps avec la méthode Velocity Verlet.
+
+    Args:
+        p: position au temps t, forme (3,).
+        v: vitesse au temps t, forme (3,).
+        dt: pas de temps (jours).
+        t: temps courant (jours).
+        acc: fonction ``acc(position, temps) -> accélération``.
+
+    Returns:
+        Le couple (position, vitesse) au temps t + dt.
     """
-    Attributs :
-        nom : nom unique de l'objet.
-        masse : masse en masses terrestres (Terre = 1), comme dans systeme_solaire.csv.
-        couleur : couleur d'affichage dans le graphique matplotlib (ex. "orange" ou "#FDB813").
-        taille : taille d'affichage (rayon relatif à celui de la Terre dans le CSV).
-        rayon : rayon de collision en UA.
-        actif : un objet inactif n'attire pas et n'est pas simulé.
+    a0 = acc(p, t)
+    p1 = p + v * dt + 0.5 * a0 * dt**2
+    a1 = acc(p1, t + dt)
+    v1 = v + 0.5 * (a0 + a1) * dt
+    return p1, v1
+
+
+def periode_kepler(a: float, M: float) -> float:
+    """Période orbitale (jours) d'après la troisième loi de Kepler.
+
+    T = 2π · √(a³ / (G · M))
+
+    Args:
+        a: demi-grand axe ou rayon de l'orbite (UA), > 0.
+        M: masse de l'astre central (M☉), > 0.
     """
-
-    #Constructeur de la classe Astre
-    def __init__(self, nom: str, masse: float, couleur: str, taille: float, rayon: float, actif: bool = True):
-        self.nom = nom
-        self.couleur = couleur
-        self.actif = en_booleen(actif)
-        #Les valeurs numériques peuvent venir du CSV ou d'un formulaire : on vérifie leur conversion
-        try:
-            self.masse = float(masse)
-            self.taille = float(taille)
-            self.rayon = float(rayon)
-        except (TypeError, ValueError):
-            raise ValueError(f"Astre « {nom} » : masse, taille et rayon doivent être des nombres") from None
-        if self.masse < 0 or self.rayon < 0 or self.taille <= 0:
-            raise ValueError(f"Astre « {nom} » : masse et rayon doivent être positifs, taille strictement positive")
-
-    @abstractmethod
-    def position(self, t: float) -> np.ndarray:
-        #Renvoie la position (x, y) en UA au temps t (jours), tableau numpy de forme (2,).
-        pass
+    if a <= 0 or M <= 0:
+        raise ValueError("periode_kepler : a et M doivent être strictement positifs")
+    return float(2 * np.pi * np.sqrt(a**3 / (G * M)))
 
 
-class AstreFixe(Astre):
-    #Astre en orbite circulaire autour du centre (0, 0) ou autour de son parent (lune).
+def vitesse_circulaire(d: float, M: float) -> float:
+    """Vitesse (UA/j) d'une orbite circulaire de rayon ``d`` autour d'une masse ``M``."""
+    if d <= 0 or M <= 0:
+        raise ValueError("vitesse_circulaire : d et M doivent être strictement positifs")
+    return float(np.sqrt(G * M / d))
+
+
+def point_cercle(distance: float, theta, inclinaison: float = 0.0) -> np.ndarray:
+    """Point(s) d'un cercle de rayon ``distance`` centré sur l'origine, incliné de ``inclinaison``.
+
+    Le plan de l'orbite est tourné autour de l'axe x :
+    r = d · (cos θ, sin θ · cos i, sin θ · sin i). Avec i = 0, l'orbite reste dans le plan z = 0.
+    ``theta`` peut être un nombre (forme (3,)) ou un tableau d'angles (forme (n, 3)).
     """
-    Attributs :
-        distance : rayon de l'orbite en UA (0 = immobile au centre, comme le Soleil).
-        periode : période de révolution en jours (0 = immobile).
-        phase : angle de l'astre à t = 0, en degrés (comme dans systeme_solaire.csv).
-        parent : astre autour duquel il tourne, ou None pour le centre.
+    c, s = np.cos(theta), np.sin(theta)
+    return distance * np.stack([c, s * np.cos(inclinaison), s * np.sin(inclinaison)], axis=-1)
+
+
+def position_orbitale(distance: float, periode: float, phase: float, t: float,
+                      inclinaison: float = 0.0) -> np.ndarray:
+    """Position sur une orbite circulaire (éventuellement inclinée) centrée sur l'origine.
+
+    θ = 2πt/T + φ (θ = φ si T = 0 : astre immobile), puis voir :func:`point_cercle`.
     """
+    theta = phase + (2 * np.pi * t / periode if periode > 0 else 0.0)
+    return point_cercle(distance, theta, inclinaison)
 
-    #Constructeur de la classe AstreFixe
-    def __init__(self, nom: str, masse: float, couleur: str, taille: float, rayon: float, actif: bool = True,
-                 distance: float = 0.0, periode: float = 0.0, phase: float = 0.0, parent=None):
-        """_summary_
 
-        Args:
-            nom (str): _description_
-            masse (float): _description_
-            couleur (str): _description_
-            taille (float): _description_
-            rayon (float): _description_
-            actif (bool, optional): _description_. Defaults to True.
-            distance (float, optional): _description_. Defaults to 0.0.
-            periode (float, optional): _description_. Defaults to 0.0.
-            phase (float, optional): _description_. Defaults to 0.0.
-            parent (_type_, optional): _description_. Defaults to None.
+def energie_specifique(p: np.ndarray, v: np.ndarray, P: np.ndarray, M: np.ndarray) -> float:
+    """Énergie mécanique par unité de masse (UA²/j²) dans le champ d'astres immobiles.
 
-        Raises:
-            ValueError: _description_
-            ValueError: _description_
-            ValueError: _description_
-        """
-        super().__init__(nom, masse, couleur, taille, rayon, actif)
-        try:
-            self.distance = float(distance)
-            self.periode = float(periode)
-            self.phase = float(phase)
-        except (TypeError, ValueError):
-            raise ValueError(f"AstreFixe « {nom} » : distance, période et phase doivent être des nombres") from None
-        if self.distance < 0 or self.periode < 0:
-            raise ValueError(f"AstreFixe « {nom} » : distance et période doivent être positives")
-        if parent is self:
-            raise ValueError(f"AstreFixe « {nom} » ne peut pas être son propre parent")
-        self.parent = parent
-
-    def _temps(self, t) -> float:
-        #Convertit le temps en nombre de jours, avec un message clair si t n'est pas un nombre.
-        try:
-            return float(t)
-        except (TypeError, ValueError):
-            raise ValueError(f"AstreFixe « {self.nom} » : le temps doit être un nombre de jours, reçu {t!r}") from None
-
-    def _angle(self, t: float) -> float:
-        #Angle en radians au temps t : theta = 2*pi*t/T + phase (l'angle reste égal à la phase si T = 0).
-        #La phase est donnée en degrés, on la convertit en radians pour cos et sin.
-        t = self._temps(t)
-        #np.radians convertit des degrés en radians : https://numpy.org/doc/stable/reference/generated/numpy.radians.html
-        #np.pi vaut 3.14159... : https://numpy.org/doc/stable/reference/constants.html
-        phase = np.radians(self.phase)
-        if self.periode > 0:
-            return 2 * np.pi * t / self.periode + phase
-        return phase
-
-    def position(self, t: float) -> np.ndarray:
-        #Position r(t) = centre + d * (cos(theta), sin(theta)), le centre étant (0, 0) ou le parent.
-        theta = self._angle(t)
-        centre = np.zeros(2) if self.parent is None else self.parent.position(t)
-        #np.array crée le vecteur [x, y] ; np.cos et np.sin prennent un angle en radians
-        #https://numpy.org/doc/stable/reference/generated/numpy.array.html
-        #https://numpy.org/doc/stable/reference/generated/numpy.cos.html
-        return centre + self.distance * np.array([np.cos(theta), np.sin(theta)])
-
-    @classmethod
-    def depuis_ligne(cls, ligne):
-        #Crée un AstreFixe à partir d'une ligne du CSV (dictionnaire ou ligne pandas).
-        #Les cases vides valent la valeur par défaut ; le parent (lune) est relié ensuite par le chargeur CSV.
-        try:
-            nom = str(ligne["nom"]).strip()
-        except (KeyError, TypeError):
-            raise ValueError("Ligne CSV invalide : la colonne « nom » est manquante") from None
-
-        def nombre(cle, defaut=0.0):
-            #ligne.get(cle, defaut) : la valeur de la colonne, ou defaut si la colonne n'existe pas
-            #(marche pour un dictionnaire et pour une ligne pandas) : https://pandas.pydata.org/docs/reference/api/pandas.Series.get.html
-            valeur = ligne.get(cle, defaut)
-            if valeur is None or str(valeur).strip() == "":
-                return defaut
-            try:
-                valeur = float(valeur)
-            except (TypeError, ValueError):
-                raise ValueError(f"Astre « {nom} », colonne « {cle} » : « {valeur} » n'est pas un nombre") from None
-            #np.isnan : vrai si la valeur est NaN, ce que pandas met dans une case vide du CSV
-            #https://numpy.org/doc/stable/reference/generated/numpy.isnan.html
-            return defaut if np.isnan(valeur) else valeur
-
-        return cls(
-            nom=nom,
-            masse=nombre("masse"),
-            couleur=str(ligne.get("couleur") or "#FFFFFF").strip(),
-            taille=nombre("taille", 5.0),
-            rayon=nombre("rayon"),
-            actif=en_booleen(ligne.get("actif", True)),
-            distance=nombre("distance"),
-            periode=nombre("periode"),
-            phase=nombre("phase"),
-        )
+    E = ½‖v‖² − Σᵢ G · Mᵢ / ‖Pᵢ − p‖. Sert à vérifier la stabilité de l'intégrateur.
+    """
+    P = np.asarray(P, dtype=float).reshape(-1, 3)
+    d = np.maximum(np.linalg.norm(P - np.asarray(p, dtype=float), axis=1), DISTANCE_MIN)
+    return float(0.5 * np.dot(v, v) - np.sum(G * np.asarray(M, dtype=float) / d))
