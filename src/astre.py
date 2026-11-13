@@ -126,3 +126,135 @@ def energie_specifique(p: np.ndarray, v: np.ndarray, P: np.ndarray, M: np.ndarra
     P = np.asarray(P, dtype=float).reshape(-1, 3)
     d = np.maximum(np.linalg.norm(P - np.asarray(p, dtype=float), axis=1), DISTANCE_MIN)
     return float(0.5 * np.dot(v, v) - np.sum(G * np.asarray(M, dtype=float) / d))
+
+
+# ============================================================================
+# Astre et AstreFixe
+# ============================================================================
+
+class Astre(ABC):
+    """Objet céleste affichable : propriétés communes aux astres et aux projectiles.
+
+    Attributes:
+        nom: identifiant unique de l'objet.
+        masse: masse en masses solaires (M☉).
+        couleur: couleur matplotlib (ex. ``"#FDB813"``).
+        taille: taille d'affichage en points (sans lien avec l'échelle réelle).
+        rayon: rayon de collision en UA (exagéré par rapport à la réalité).
+        actif: un objet inactif n'attire pas / n'est pas simulé.
+    """
+
+    def __init__(
+        self,
+        nom: str,
+        masse: float,
+        couleur: str = "#FFFFFF",
+        taille: float = 5.0,
+        rayon: float = 0.0,
+        actif: bool = True,
+    ) -> None:
+        self.nom = nom
+        self.masse = float(masse)
+        self.couleur = couleur
+        self.taille = float(taille)
+        self.rayon = float(rayon)
+        self.actif = bool(actif)
+
+    @abstractmethod
+    def position(self, t: float) -> np.ndarray:
+        """Position (UA) au temps ``t`` (jours), forme (3,)."""
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(nom={self.nom!r}, masse={self.masse}, actif={self.actif})"
+
+
+def _valeur(ligne: Mapping[str, Any], cle: str, defaut: float = 0.0) -> float:
+    """Lit un nombre dans une ligne du CSV (``defaut`` si absent, vide ou invalide)."""
+    x = ligne.get(cle, defaut)
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return defaut
+    return defaut if np.isnan(x) else x
+
+
+class AstreFixe(Astre):
+    """Astre dont la position est donnée par une formule d'orbite circulaire.
+
+    L'orbite est centrée sur (0, 0, 0) ou, si ``parent`` est défini (lune, P3),
+    sur la position du parent.
+
+    Attributes:
+        distance: rayon de l'orbite d (UA). 0 = immobile au centre.
+        periode: période de révolution T (jours). 0 = immobile.
+        phase: angle φ à t = 0 (radians).
+        inclinaison: angle i entre le plan de l'orbite et le plan (x, y) (radians).
+        parent: astre autour duquel on tourne, ou None.
+    """
+
+    def __init__(
+        self,
+        nom: str,
+        masse: float,
+        distance: float = 0.0,
+        periode: float = 0.0,
+        phase: float = 0.0,
+        couleur: str = "#FFFFFF",
+        taille: float = 5.0,
+        rayon: float = 0.0,
+        actif: bool = True,
+        parent: AstreFixe | None = None,
+        inclinaison: float = 0.0,
+    ) -> None:
+        super().__init__(nom, masse, couleur, taille, rayon, actif)
+        self.distance = float(distance)
+        self.periode = float(periode)
+        self.phase = float(phase)
+        self.inclinaison = float(inclinaison)
+        self.parent = parent
+
+    def _centre(self, t: float) -> np.ndarray:
+        """Centre de l'orbite : origine ou position du parent."""
+        return np.zeros(3) if self.parent is None else self.parent.position(t)
+
+    def position(self, t: float) -> np.ndarray:
+        """Position r(t) = centre + d · (cos θ, sin θ · cos i, sin θ · sin i) avec θ = 2πt/T + φ."""
+        return self._centre(t) + position_orbitale(self.distance, self.periode, self.phase, t, self.inclinaison)
+
+    def vitesse(self, t: float) -> np.ndarray:
+        """Vitesse (UA/j) au temps ``t``, dérivée exacte de :meth:`position`.
+
+        dr/dθ = d · (−sin θ, cos θ · cos i, cos θ · sin i) s'obtient en décalant la phase de π/2.
+        """
+        v_parent = np.zeros(3) if self.parent is None else self.parent.vitesse(t)
+        if self.periode <= 0 or self.distance == 0:
+            return v_parent
+        drdtheta = position_orbitale(self.distance, self.periode, self.phase + np.pi / 2, t, self.inclinaison)
+        return v_parent + (2 * np.pi / self.periode) * drdtheta
+
+    def orbite(self, t: float, n: int = 200) -> np.ndarray:
+        """Points de l'orbite complète (pour l'affichage), forme (n + 1, 3).
+
+        Pour une lune, l'orbite est dessinée autour de la position du parent au temps ``t``.
+        """
+        angles = np.linspace(0.0, 2 * np.pi, n + 1)
+        return point_cercle(self.distance, angles, self.inclinaison) + self._centre(t)
+
+    @classmethod
+    def depuis_ligne(cls, ligne: Mapping[str, Any]) -> AstreFixe:
+        """Construit un astre depuis une ligne du CSV (dictionnaire ou ``pandas.Series``).
+
+        Le lien ``parent`` est résolu ensuite par le chargeur.
+        """
+        return cls(
+            nom=str(ligne["nom"]).strip(),
+            masse=_valeur(ligne, "masse"),
+            distance=_valeur(ligne, "distance"),
+            periode=_valeur(ligne, "periode"),
+            phase=_valeur(ligne, "phase"),
+            inclinaison=_valeur(ligne, "inclinaison"),
+            couleur=str(ligne.get("couleur") or "#FFFFFF").strip(),
+            taille=_valeur(ligne, "taille", 5.0),
+            rayon=_valeur(ligne, "rayon"),
+            actif=bool(int(_valeur(ligne, "actif", 1.0))),
+        )
