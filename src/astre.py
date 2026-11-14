@@ -330,3 +330,208 @@ class AstreElliptique(AstreFixe):
         astre.excentricite = _valeur(ligne, "excentricite")
         astre.perihelie = _valeur(ligne, "perihelie")
         return astre
+
+
+# ============================================================================
+# Projectile
+# ============================================================================
+
+ACTIF = "actif"
+COLLISION = "collision"
+EXPIRE = "expire"
+EN_ATTENTE = "en attente"
+"""États possibles d'un projectile (EN_ATTENTE : pas encore apparu)."""
+
+
+class Projectile(Astre):
+    """Projectile soumis à la gravité des astres actifs.
+
+    L'historique stocke un état par pas de simulation depuis son apparition :
+    la ligne ``k`` correspond au pas global ``pas_apparition + k`` et contient
+    ``[x, y, z, vx, vy, vz]``. Reculer dans le temps
+    ne recalcule donc rien : on relit simplement une ligne plus ancienne.
+
+    Attributes:
+        pos0, vit0: position (UA) et vitesse (UA/j) initiales, forme (3,).
+        t_apparition: temps (jours) à partir duquel le projectile existe.
+        duree_vie: durée de vie (jours) ; au-delà, le projectile expire.
+        etat: ``"actif"``, ``"collision"`` ou ``"expire"`` (état au dernier pas calculé).
+        cible: nom de l'astre percuté, ou None.
+        pas_apparition: pas global de la première ligne de l'historique (None si pas apparu).
+        pas_fin: pas global où la trajectoire s'est arrêtée (None si toujours en vol).
+    """
+
+    def __init__(
+        self,
+        nom: str,
+        masse: float,
+        pos0: np.ndarray,
+        vit0: np.ndarray,
+        duree_vie: float,
+        t_apparition: float = 0.0,
+        couleur: str = "#FFFFFF",
+        taille: float = 3.0,
+        rayon: float = 0.0,
+        actif: bool = True,
+    ) -> None:
+        pos0 = np.asarray(pos0, dtype=float).reshape(-1)
+        vit0 = np.asarray(vit0, dtype=float).reshape(-1)
+        if pos0.shape not in ((2,), (3,)) or vit0.shape not in ((2,), (3,)):
+            raise ValueError("pos0 et vit0 doivent avoir 2 (x, y) ou 3 (x, y, z) composantes")
+        pos0, vit0 = np.append(pos0, 0.0)[:3], np.append(vit0, 0.0)[:3]   # en 2D, z = 0
+        super().__init__(nom, masse, couleur, taille, rayon, actif)
+        if duree_vie <= 0:
+            raise ValueError("duree_vie doit être strictement positive")
+        self.pos0 = pos0
+        self.vit0 = vit0
+        self.duree_vie = float(duree_vie)
+        self.t_apparition = float(t_apparition)
+        self.reinitialiser()
+
+    # ------------------------------------------------------------------ état
+    def reinitialiser(self) -> None:
+        """Efface l'historique : le projectile redevient « pas encore apparu »."""
+        self._donnees = np.empty((64, 6))
+        self._temps = np.empty(64)
+        self._n = 0
+        self.etat = ACTIF
+        self.cible: str | None = None
+        self.pas_apparition: int | None = None
+        self.pas_fin: int | None = None
+
+    def demarrer(self, pas: int, t: float) -> None:
+        """Fait apparaître le projectile au pas global ``pas`` (temps ``t``) à pos0 / vit0."""
+        self.reinitialiser()
+        self.pas_apparition = pas
+        self.ajouter_etat(self.pos0, self.vit0, t)
+
+    @property
+    def est_apparu(self) -> bool:
+        return self.pas_apparition is not None
+
+    @property
+    def en_vol(self) -> bool:
+        """Vrai si le projectile est apparu et ne s'est pas arrêté."""
+        return self.est_apparu and self.etat == ACTIF
+
+    @property
+    def historique(self) -> np.ndarray:
+        """États calculés, forme (N, 6) : colonnes [x, y, z, vx, vy, vz]."""
+        return self._donnees[: self._n]
+
+    @property
+    def temps_historique(self) -> np.ndarray:
+        """Temps (jours) de chaque ligne de l'historique, forme (N,)."""
+        return self._temps[: self._n]
+
+    @property
+    def dernier_pas(self) -> int | None:
+        """Pas global de la dernière ligne de l'historique."""
+        return None if self.pas_apparition is None else self.pas_apparition + self._n - 1
+
+    def ajouter_etat(self, pos: np.ndarray, vit: np.ndarray, t: float) -> None:
+        """Ajoute un état (position, vitesse) au temps ``t`` à la fin de l'historique."""
+        if self._n == self._donnees.shape[0]:            # capacité doublée : ajout en O(1) amorti
+            self._donnees = np.concatenate([self._donnees, np.empty_like(self._donnees)])
+            self._temps = np.concatenate([self._temps, np.empty_like(self._temps)])
+        self._donnees[self._n, :3] = pos
+        self._donnees[self._n, 3:] = vit
+        self._temps[self._n] = t
+        self._n += 1
+
+    def terminer(self, etat: str, cible: str | None = None) -> None:
+        """Arrête la trajectoire au dernier pas calculé (collision ou expiration)."""
+        self.etat = etat
+        self.cible = cible
+        self.pas_fin = self.dernier_pas
+
+    def tronquer(self, pas: int) -> None:
+        """Oublie les états postérieurs au pas global ``pas`` (avant un recalcul)."""
+        if self.pas_apparition is None:
+            return
+        if pas < self.pas_apparition:
+            self.reinitialiser()
+            return
+        self._n = min(self._n, pas - self.pas_apparition + 1)
+        if self.pas_fin is not None and self.pas_fin > pas:
+            self.etat, self.cible, self.pas_fin = ACTIF, None, None
+
+    # ------------------------------------------------------------- lecture
+    def _indice(self, pas: int) -> int | None:
+        """Ligne de l'historique correspondant au pas global ``pas`` (bornée au dernier état)."""
+        if self.pas_apparition is None or pas < self.pas_apparition:
+            return None
+        return min(pas - self.pas_apparition, self._n - 1)
+
+    def etat_a(self, pas: int) -> np.ndarray | None:
+        """État ``[x, y, z, vx, vy, vz]`` au pas global ``pas``, ou None s'il n'est pas encore apparu.
+
+        Après une collision ou une expiration, renvoie le dernier état.
+        """
+        i = self._indice(pas)
+        return None if i is None else self._donnees[i].copy()
+
+    def trajectoire(self, pas: int) -> np.ndarray:
+        """Positions de l'apparition jusqu'au pas ``pas`` inclus, forme (n, 3)."""
+        i = self._indice(pas)
+        if i is None:
+            return np.empty((0, 3))
+        return self._donnees[: i + 1, :3]
+
+    def etat_au_pas(self, pas: int) -> str:
+        """État lisible au pas global ``pas`` (utile après avoir reculé)."""
+        if self.pas_apparition is None or pas < self.pas_apparition:
+            return EN_ATTENTE
+        if self.pas_fin is not None and pas >= self.pas_fin:
+            return self.etat
+        return ACTIF
+
+    def position(self, t: float) -> np.ndarray:
+        """Position au temps ``t`` lue dans l'historique (pos0 avant l'apparition)."""
+        if self._n == 0 or t < self._temps[0]:
+            return self.pos0.copy()
+        i = int(np.searchsorted(self.temps_historique, t, side="right")) - 1
+        return self._donnees[i, :3].copy()
+
+    def distance_initiale(self) -> float:
+        """Distance de pos0 au centre (affichée dans la colonne « Distance » du gestionnaire)."""
+        return float(np.linalg.norm(self.pos0))
+
+    @classmethod
+    def depuis_ligne(cls, ligne: Mapping[str, Any]) -> Projectile:
+        """Construit un projectile depuis une ligne du CSV."""
+        return cls(
+            nom=str(ligne["nom"]).strip(),
+            masse=_valeur(ligne, "masse"),
+            pos0=np.array([_valeur(ligne, "x"), _valeur(ligne, "y"), _valeur(ligne, "z")]),
+            vit0=np.array([_valeur(ligne, "vx"), _valeur(ligne, "vy"), _valeur(ligne, "vz")]),
+            duree_vie=_valeur(ligne, "duree_vie"),
+            t_apparition=_valeur(ligne, "t_apparition"),
+            couleur=str(ligne.get("couleur") or "#FFFFFF").strip(),
+            taille=_valeur(ligne, "taille", 3.0),
+            rayon=_valeur(ligne, "rayon"),
+            actif=bool(int(_valeur(ligne, "actif", 1.0))),
+        )
+
+
+# ============================================================================
+# Auto-test : python astre.py
+# ============================================================================
+
+if __name__ == "__main__":
+    # Test de la semaine 1 : un projectile à 1 UA avec v = √(GM/d) revient à son départ après ~365 jours.
+    soleil = AstreFixe("Soleil", 1.0)
+    v = vitesse_circulaire(1.0, 1.0)
+    pos, vit = np.array([1.0, 0.0, 0.0]), np.array([0.0, v, 0.0])
+    T = periode_kepler(1.0, 1.0)
+    dt = 0.5
+
+    def acc(p, t):
+        return acceleration(p, soleil.position(t)[None, :], np.array([soleil.masse]))
+
+    p, w = pos, vit
+    for k in range(int(round(T / dt))):
+        p, w = pas_verlet(p, w, dt, k * dt, acc)
+    ecart = float(np.linalg.norm(p - pos))
+    print(f"v circulaire = {v:.4f} UA/j, T Kepler = {T:.2f} j, écart au retour = {ecart:.5f} UA")
+    print("OK" if ecart < 0.01 else "ÉCHEC")
