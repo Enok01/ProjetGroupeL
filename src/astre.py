@@ -258,3 +258,75 @@ class AstreFixe(Astre):
             rayon=_valeur(ligne, "rayon"),
             actif=bool(int(_valeur(ligne, "actif", 1.0))),
         )
+
+
+def anomalie_excentrique(M: float, e: float) -> float:
+    """Résout l'équation de Kepler E − e · sin E = M par la méthode de Newton."""
+    E = M if e < 0.8 else np.pi
+    for _ in range(15):
+        E -= (E - e * np.sin(E) - M) / (1 - e * np.cos(E))
+    return E
+
+
+def point_ellipse(a: float, e: float, perihelie: float, E, inclinaison: float = 0.0) -> np.ndarray:
+    """Point(s) d'une ellipse de foyer l'origine, pour l'anomalie excentrique ``E``.
+
+    Dans le plan de l'orbite : (a (cos E − e), a √(1 − e²) sin E), tourné de ω (périhélie),
+    puis incliné de i autour de l'axe x comme :func:`point_cercle`.
+    """
+    x = a * (np.cos(E) - e)
+    y = a * np.sqrt(1 - e**2) * np.sin(E)
+    c, s = np.cos(perihelie), np.sin(perihelie)
+    X, Y = x * c - y * s, x * s + y * c
+    return np.stack([X, Y * np.cos(inclinaison), Y * np.sin(inclinaison)], axis=-1)
+
+
+class AstreElliptique(AstreFixe):
+    """Astre sur une orbite elliptique (lois de Kepler), le centre étant un foyer.
+
+    ``distance`` est le demi-grand axe a et ``phase`` l'anomalie moyenne à t = 0.
+
+    Attributes:
+        excentricite: e, entre 0 (cercle) et 1 exclu.
+        perihelie: argument du périhélie ω (radians), orientation du grand axe.
+    """
+
+    def __init__(self, *args, excentricite: float = 0.0, perihelie: float = 0.0, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        if not 0 <= excentricite < 1:
+            raise ValueError("excentricite doit être dans [0, 1[")
+        self.excentricite = float(excentricite)
+        self.perihelie = float(perihelie)
+
+    def _anomalie(self, t: float) -> float:
+        """Anomalie excentrique E au temps ``t`` (anomalie moyenne M = 2πt/T + φ)."""
+        M = self.phase + (2 * np.pi * t / self.periode if self.periode > 0 else 0.0)
+        return anomalie_excentrique(M, self.excentricite)
+
+    def position(self, t: float) -> np.ndarray:
+        return self._centre(t) + point_ellipse(self.distance, self.excentricite, self.perihelie,
+                                               self._anomalie(t), self.inclinaison)
+
+    def vitesse(self, t: float) -> np.ndarray:
+        """Vitesse exacte : dr/dt = dr/dE · dE/dt avec dE/dt = (2π/T) / (1 − e cos E)."""
+        v_parent = np.zeros(3) if self.parent is None else self.parent.vitesse(t)
+        if self.periode <= 0 or self.distance == 0:
+            return v_parent
+        a, e, E = self.distance, self.excentricite, self._anomalie(t)
+        x, y = -a * np.sin(E), a * np.sqrt(1 - e**2) * np.cos(E)
+        c, s = np.cos(self.perihelie), np.sin(self.perihelie)
+        X, Y = x * c - y * s, x * s + y * c
+        drdE = np.array([X, Y * np.cos(self.inclinaison), Y * np.sin(self.inclinaison)])
+        return v_parent + drdE * (2 * np.pi / self.periode) / (1 - e * np.cos(E))
+
+    def orbite(self, t: float, n: int = 200) -> np.ndarray:
+        E = np.linspace(0.0, 2 * np.pi, n + 1)
+        return point_ellipse(self.distance, self.excentricite, self.perihelie, E, self.inclinaison) + self._centre(t)
+
+    @classmethod
+    def depuis_ligne(cls, ligne: Mapping[str, Any]) -> AstreElliptique:
+        """Comme :meth:`AstreFixe.depuis_ligne`, avec les colonnes ``excentricite`` et ``perihelie``."""
+        astre = super().depuis_ligne(ligne)
+        astre.excentricite = _valeur(ligne, "excentricite")
+        astre.perihelie = _valeur(ligne, "perihelie")
+        return astre
