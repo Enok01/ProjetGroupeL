@@ -1,94 +1,140 @@
-from src.astre import AstreFixe
-from src.chargeur_csv import charger_csv
-from src.projectile import Projectile
-from src.physique import calculer_trajectoire
-from src.exceptions import *
+"""Simulation et données (membre B).
+
+Contient la classe Simulation (temps, collisions, historique) et les fonctions
+du chargeur CSV (charger, valider, sauvegarder, exporter_trajectoire).
+Dépend seulement de astre.py.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any, Iterable
+
+import numpy as np
+import pandas as pd
+from matplotlib.colors import is_color_like
+
+from astre import (ACTIF, COLLISION, EN_ATTENTE, EXPIRE, Astre, AstreElliptique, AstreFixe, Projectile,
+                   acceleration, pas_verlet, periode_kepler)
+
+
+# ============================================================================
+# Simulation
+# ============================================================================
+
+DT_DEFAUT: float = 0.5
+"""Pas de temps par défaut (jours)."""
+
+_EPS_T = 1e-9
 
 
 class Simulation:
-    """Contient la liste des astres et projectiles, et génère leurs trajectoires via physique_Kepler"""
-    def __init__(self):
-        self.astres: list[AstreFixe] = []
-        self.projectiles: list[Projectile] = []
-        self.dt = 0.1
-        self.moments_cle: list[int] = []
+    """Simulation pas à pas en 3D (la 2D est le cas z = 0).
 
-    @property
-    def astres_et_projectiles(self):
-        return self.astres, self.projectiles
+    Les astres suivent leur orbite par formule ; seuls les projectiles actifs
+    sont intégrés. Chaque pas calculé est conservé : ``pas`` est le pas affiché,
+    ``pas_max`` le dernier pas déjà calculé. Avancer quand ``pas < pas_max``
+    relit l'historique ; toute modification (activation, dt, nouveau projectile…)
+    efface d'abord le futur déjà calculé pour rester cohérente.
 
-    def temps_max(self, padt=50):
-        """
-        :param padt: Ajoute un peu de temps après la disparition du dernier projectile.
-        :return: Le temps maximal de la ligne du temps
-        """
-        t_max = 0
-        if self.projectiles:
-            for projectile in self.projectiles:
-                temps_mort = projectile.temps_apparition + projectile.duree_vie
-                if temps_mort > t_max:
-                    t_max = temps_mort
-        return t_max + padt
+    Attributes:
+        astres: astres fixes (positions analytiques).
+        projectiles: projectiles intégrés numériquement.
+        dt: pas de temps (jours) utilisé pour les prochains pas calculés.
+        pas: pas courant.
+        pas_max: dernier pas déjà calculé.
+    """
 
-    def moment_cle_prochain(self, t: int, direction: str = "avancer") -> int:
-        """
-        Trouve le moment-clé qui suit ou précède le
+    def __init__(
+        self,
+        astres: Iterable[AstreFixe],
+        projectiles: Iterable[Projectile] = (),
+        dt: float = DT_DEFAUT,
+    ) -> None:
+        if dt <= 0:
+            raise ValueError("dt doit être strictement positif")
+        self.astres: list[AstreFixe] = list(astres)
+        self.projectiles: list[Projectile] = list(projectiles)
+        self.dt = float(dt)
+        noms = [o.nom for o in self.objets()]
+        doublons = {n for n in noms if noms.count(n) > 1}
+        if doublons:
+            raise ValueError(f"Noms en double : {', '.join(sorted(doublons))}")
+        self.reinitialiser()
 
-        :param t: Le temps à relativiser
-        :param direction: Soit "avancer" ou "reculer", décide quelle direction on souhaite regarder
-        :return: L'indice de temps du moment-clé, ou t lui-même si l'indice est à l'extrémité de la ligne du temps.
-        :exception ValueError: Si le temps fourni est négatif ou plus grand que le temps maximal de la simulation
-                               OU Si la direction fournie est invalide.
-        """
-        if t < 0 or t > self.temps_max():
-            raise ValueError("Le temps spécifié est hors des limites de la simulation.")
+    # ------------------------------------------------------------- temps
+    def temps(self, pas: int | None = None) -> float:
+        """Temps simulé (jours) au pas ``pas`` (par défaut le pas courant)."""
+        return self._temps[self.pas if pas is None else pas]
 
-        print(self.moments_cle)
-        if self.moments_cle[len(self.moments_cle) - 1] <= t <= self.temps_max():
-            return self.temps_max()
-        elif direction == "avancer":
-            moments_pertinents = [mc for mc in self.moments_cle if mc > t]  # Trouve tous les mc qui sont après t
-            if moments_pertinents:
-                return moments_pertinents[0]  # Le premier mc plus grand que t est celui qui le suit
+    def avancer(self, n: int = 1) -> None:
+        """Avance de ``n`` pas, en relisant l'historique s'il existe, sinon en calculant."""
+        for _ in range(max(0, int(n))):
+            if self.pas < self.pas_max:
+                self.pas += 1
             else:
-                return t
-        elif direction == "reculer":
-            moments_pertinents = [mc for mc in self.moments_cle if mc < t]  # Trouve tous les mc qui sont avant t
-            if moments_pertinents:
-                return moments_pertinents[-1]  # Le dernier mc plus petit que t est celui qui le précède
-            else:
-                return t
-        else:
-            raise ValueError
+                self._calculer_pas()
 
-    def ajouter_moment_cle(self, t: int):
-        if t >= self.temps_max():
-            raise ValueError("Le temps spécifié est hors des limites de la simulation.\n"
-                             + "temps_max = " + str(self.temps_max()) + "\n"
-                             + "t = " + str(t))
+    def reculer(self, n: int = 1) -> None:
+        """Recule de ``n`` pas (sans descendre sous 0) ; rien n'est recalculé."""
+        self.pas = max(0, self.pas - max(0, int(n)))
 
-        self.moments_cle.append(t)
-        self.moments_cle.sort()
+    def reinitialiser(self) -> None:
+        """Revient au pas 0 et efface tout l'historique calculé."""
+        self.pas = 0
+        self.pas_max = 0
+        self._temps: list[float] = [0.0]
+        for p in self.projectiles:
+            p.reinitialiser()
+        self._demarrer_projectiles()
 
-    def recalculer(self):
-        self.moments_cle = []  # On repart de zéro, sinon les moments-clés s'accumulent
-        for projectile in self.projectiles:
-            if projectile.actif:
-                projectile.reinitialiser()  # Efface l'ancien historique avant de recalculer
-                try:
-                    projectile.cible = calculer_trajectoire(projectile, self.astres, self.dt, projectile.duree_vie)
-                    if projectile.cible is not None:
-                        projectile.etat = "collision"
-                except TempsMaximumAtteinte:
-                    projectile.etat = "expire"
-                except HorsSystemeError:
-                    print(f"Le projectile {projectile.nom} est sorti du système!"
-                          f"Portez attention aux valeurs de vit0_x et vit0_y, elles sont en UA/jour.")
-                    projectile.etat = "hors systeme"
-                finally:
-                    self.ajouter_moment_cle(len(projectile.historique[:, 0]) - 1)
+    def definir_dt(self, dt: float) -> None:
+        """Change le pas de temps ; le futur déjà calculé est effacé."""
+        if dt <= 0:
+            raise ValueError("dt doit être strictement positif")
+        self._tronquer()
+        self.dt = float(dt)
 
-    def importer(self, fichier):
-        astres, projectiles = charger_csv(fichier)
-        self.astres = astres.copy()
-        self.projectiles = projectiles.copy()
+    # ------------------------------------------------------------ objets
+    def objets(self) -> list[Astre]:
+        """Astres puis projectiles, dans l'ordre d'affichage."""
+        return [*self.astres, *self.projectiles]
+
+    def objet(self, nom: str) -> Astre:
+        """Renvoie l'objet nommé ``nom`` (KeyError s'il n'existe pas)."""
+        for o in self.objets():
+            if o.nom == nom:
+                return o
+        raise KeyError(nom)
+
+    def projectile(self, nom: str) -> Projectile:
+        """Renvoie le projectile nommé ``nom`` (KeyError sinon)."""
+        o = self.objet(nom)
+        if not isinstance(o, Projectile):
+            raise KeyError(f"{nom} n'est pas un projectile")
+        return o
+
+    def activer(self, nom: str, actif: bool) -> None:
+        """Active ou désactive un objet ; le futur déjà calculé est effacé."""
+        o = self.objet(nom)
+        if o.actif != bool(actif):
+            self._tronquer()
+            o.actif = bool(actif)
+
+    def modifier(self, nom: str, champ: str, valeur: Any) -> None:
+        """Modifie une propriété (valeur déjà validée) ; le futur déjà calculé est effacé."""
+        o = self.objet(nom)
+        if not hasattr(o, champ):
+            raise AttributeError(f"{nom} n'a pas de propriété « {champ} »")
+        self._tronquer()
+        setattr(o, champ, valeur)
+
+    def ajouter_projectile(self, projectile: Projectile) -> None:
+        """Lance un projectile au temps courant (formulaire P2)."""
+        if any(o.nom == projectile.nom for o in self.objets()):
+            raise ValueError(f"Le nom « {projectile.nom} » est déjà utilisé")
+        self._tronquer()
+        projectile.t_apparition = self.temps()
+        self.projectiles.append(projectile)
+        self._demarrer_projectiles()
