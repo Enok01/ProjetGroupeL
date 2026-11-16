@@ -138,3 +138,111 @@ class Simulation:
         projectile.t_apparition = self.temps()
         self.projectiles.append(projectile)
         self._demarrer_projectiles()
+
+    # ---------------------------------------------------------- physique
+    def positions_astres(self, t: float, seulement_actifs: bool = False) -> np.ndarray:
+        """Positions des astres au temps ``t``, forme (k, 3)."""
+        astres = [a for a in self.astres if a.actif or not seulement_actifs]
+        if not astres:
+            return np.empty((0, 3))
+        return np.array([a.position(t) for a in astres])
+
+    def _masses_actives(self) -> np.ndarray:
+        return np.array([a.masse for a in self.astres if a.actif])
+
+    def acceleration(self, p: np.ndarray, t: float) -> np.ndarray:
+        """Accélération due aux astres actifs au point ``p`` et au temps ``t``."""
+        return acceleration(p, self.positions_astres(t, True), self._masses_actives())
+
+    def _calculer_pas(self) -> None:
+        """Calcule le pas ``pas_max + 1`` pour tous les projectiles en vol."""
+        t, dt = self.temps(), self.dt
+        t1 = t + dt
+        M = self._masses_actives()
+
+        def acc(p: np.ndarray, tt: float) -> np.ndarray:
+            return acceleration(p, self.positions_astres(tt, True), M)
+
+        for p in self.projectiles:
+            if not p.en_vol or p.dernier_pas != self.pas:
+                continue
+            etat = p.etat_a(self.pas)
+            pos, vit = etat[:3], etat[3:]
+            if p.actif:
+                pos, vit = pas_verlet(pos, vit, dt, t, acc)
+            p.ajouter_etat(pos, vit, t1)          # inactif : état figé, mais l'historique reste aligné
+            cible = self._collision(pos, t1, p) if p.actif else None
+            if cible is not None:
+                p.terminer(COLLISION, cible)
+            elif t1 - p.temps_historique[0] >= p.duree_vie - _EPS_T:
+                p.terminer(EXPIRE)
+
+        self._temps.append(t1)
+        self.pas += 1
+        self.pas_max = self.pas
+        self._demarrer_projectiles()
+
+    def _collision(self, p: np.ndarray, t: float, projectile: Projectile | None = None) -> str | None:
+        """Nom de l'astre actif le plus proche dont le rayon de collision contient ``p``, sinon None."""
+        rayon_proj = projectile.rayon if projectile is not None else 0.0
+        meilleur, d_min = None, np.inf
+        for a in self.astres:
+            if not a.actif or a.rayon <= 0:
+                continue
+            d = float(np.linalg.norm(a.position(t) - p))
+            if d < a.rayon + rayon_proj and d < d_min:
+                meilleur, d_min = a.nom, d
+        return meilleur
+
+    # ------------------------------------------------------- historique
+    def _tronquer(self) -> None:
+        """Efface les pas calculés après le pas courant."""
+        if self.pas < self.pas_max:
+            for p in self.projectiles:
+                p.tronquer(self.pas)
+            del self._temps[self.pas + 1:]
+            self.pas_max = self.pas
+
+    def _demarrer_projectiles(self) -> None:
+        """Fait apparaître les projectiles dont l'heure est venue (uniquement au dernier pas calculé)."""
+        if self.pas != self.pas_max:
+            return
+        t = self.temps()
+        for p in self.projectiles:
+            if not p.est_apparu and p.t_apparition <= t + _EPS_T:
+                p.demarrer(self.pas, t)
+
+    # ---------------------------------------------------------- lecture
+    def infos_projectile(self, nom: str, pas: int | None = None) -> dict[str, Any]:
+        """Informations d'un projectile au pas ``pas`` (pas courant par défaut).
+
+        Clés : nom, masse, etat, cible, t, age, position, vitesse, v, acceleration, a.
+        Les grandeurs vectorielles valent None si le projectile n'est pas encore apparu.
+        """
+        p = self.projectile(nom)
+        pas = self.pas if pas is None else pas
+        etat = p.etat_au_pas(pas)
+        infos: dict[str, Any] = {
+            "nom": p.nom, "masse": p.masse, "etat": etat,
+            "cible": p.cible if etat == COLLISION else None,
+            "t": self.temps(pas), "age": None, "position": None, "vitesse": None,
+            "v": None, "acceleration": None, "a": None,
+        }
+        ligne = p.etat_a(pas)
+        if ligne is None or etat == EN_ATTENTE:
+            return infos
+        i = min(pas - p.pas_apparition, len(p.historique) - 1)
+        t_obj = float(p.temps_historique[i])
+        pos, vit = ligne[:3], ligne[3:]
+        acc = self.acceleration(pos, t_obj) if etat == ACTIF and p.actif else np.zeros(3)
+        infos.update(
+            age=t_obj - float(p.temps_historique[0]), position=pos, vitesse=vit,
+            v=float(np.linalg.norm(vit)), acceleration=acc, a=float(np.linalg.norm(acc)),
+        )
+        return infos
+
+    def serie_vitesse(self, nom: str) -> tuple[np.ndarray, np.ndarray]:
+        """Temps (jours) et norme de la vitesse (UA/j) de tout l'historique calculé du projectile."""
+        p = self.projectile(nom)
+        h = p.historique
+        return p.temps_historique.copy(), np.linalg.norm(h[:, 3:], axis=1)
