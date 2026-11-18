@@ -246,3 +246,163 @@ class Simulation:
         p = self.projectile(nom)
         h = p.historique
         return p.temps_historique.copy(), np.linalg.norm(h[:, 3:], axis=1)
+
+
+# ============================================================================
+# Chargeur CSV
+# ============================================================================
+
+COLONNES: list[str] = [
+    "type", "nom", "actif", "masse", "distance", "periode", "phase",
+    "x", "y", "vx", "vy", "duree_vie", "rayon", "taille", "couleur",
+]
+"""Colonnes obligatoires (dans l'ordre du format de référence)."""
+
+COLONNES_OPTIONNELLES: list[str] = ["parent", "t_apparition", "inclinaison", "z", "vz", "excentricite", "perihelie"]
+"""Colonnes facultatives : lunes (P3), apparition différée, 3D et ellipses (vides = 0)."""
+
+TAILLE_ASTRE, TAILLE_PROJECTILE = 6.0, 3.0
+COULEUR_DEFAUT = "#FFFFFF"
+
+_VRAI = {"1", "true", "vrai", "oui", "yes"}
+_FAUX = {"0", "false", "faux", "non", "no"}
+
+
+class ErreurCSV(ValueError):
+    """Fichier CSV invalide ; ``erreurs`` contient un message par problème trouvé."""
+
+    def __init__(self, erreurs: list[str]) -> None:
+        super().__init__("\n".join(erreurs))
+        self.erreurs = erreurs
+
+
+# ---------------------------------------------------------------- utilitaires
+def _vide(x: Any) -> bool:
+    return x is None or (isinstance(x, float) and math.isnan(x)) or str(x).strip() == ""
+
+
+def _nombre(x: Any) -> float:
+    """Convertit en float fini ; ValueError sinon."""
+    v = float(str(x).strip())
+    if not math.isfinite(v):
+        raise ValueError
+    return v
+
+
+def _lire(chemin: str | Path) -> pd.DataFrame:
+    df = pd.read_csv(chemin, dtype=str, keep_default_na=False, skipinitialspace=True)
+    df.columns = [str(c).strip().lower() for c in df.columns]
+    return df.apply(lambda col: col.str.strip())
+
+
+# ------------------------------------------------------------------ validation
+def valider(df: pd.DataFrame) -> list[str]:
+    """Vérifie un tableau lu depuis le CSV.
+
+    Returns:
+        La liste des erreurs (vide si le tableau est valide). Chaque message indique
+        la ligne du fichier (en-tête = ligne 1) et la colonne fautive.
+    """
+    erreurs: list[str] = []
+    manquantes = [c for c in COLONNES if c not in df.columns]
+    if manquantes:
+        return [f"Colonnes manquantes : {', '.join(manquantes)}"]
+    if df.empty:
+        return ["Le fichier ne contient aucun objet."]
+
+    noms_vus: dict[str, int] = {}
+    astres: dict[str, int] = {}
+    for i, ligne in df.iterrows():
+        n = int(i) + 2
+        type_ = str(ligne["type"]).lower()
+        nom = str(ligne["nom"])
+
+        def err(col: str, msg: str) -> None:
+            erreurs.append(f"Ligne {n} ({nom or '?'}), colonne « {col} » : {msg}")
+
+        def nombre(col: str, obligatoire: bool, mini: float | None = None, strict: bool = False,
+                   maxi: float | None = None) -> None:
+            if col not in ligne.index or _vide(ligne[col]):
+                if obligatoire:
+                    err(col, "valeur obligatoire")
+                return
+            try:
+                v = _nombre(ligne[col])
+            except ValueError:
+                err(col, f"« {ligne[col]} » n'est pas un nombre")
+                return
+            if mini is not None and (v <= mini if strict else v < mini):
+                err(col, f"doit être {'>' if strict else '≥'} {mini:g}")
+            if maxi is not None and v >= maxi:
+                err(col, f"doit être < {maxi:g}")
+
+        if type_ not in ("astre", "projectile"):
+            err("type", f"« {ligne['type']} » : attendu « astre » ou « projectile »")
+            continue
+        if not nom:
+            err("nom", "valeur obligatoire")
+        elif nom in noms_vus:
+            err("nom", f"déjà utilisé ligne {noms_vus[nom]}")
+        else:
+            noms_vus[nom] = n
+        if not _vide(ligne["actif"]) and str(ligne["actif"]).lower() not in _VRAI | _FAUX:
+            err("actif", "attendu 1 ou 0")
+        nombre("masse", True, 0.0)
+        nombre("rayon", False, 0.0)
+        nombre("taille", False, 0.0, strict=True)
+        if not _vide(ligne["couleur"]) and not is_color_like(ligne["couleur"]):
+            err("couleur", f"« {ligne['couleur']} » n'est pas une couleur valide")
+
+        if type_ == "astre":
+            astres[nom] = n
+            nombre("distance", True, 0.0)
+            nombre("periode", False, 0.0)
+            nombre("phase", False)
+            nombre("inclinaison", False)
+            nombre("perihelie", False)
+            nombre("excentricite", False, 0.0, maxi=1.0)
+        else:
+            for col in ("x", "y", "vx", "vy"):
+                nombre(col, True)
+            for col in ("z", "vz"):
+                nombre(col, False)
+            nombre("duree_vie", True, 0.0, strict=True)
+            nombre("t_apparition", False, 0.0)
+
+    if "parent" in df.columns:                      # lunes (P3) : parent existant, sans cycle
+        parents = {str(r["nom"]): str(r["parent"]) for _, r in df.iterrows()
+                   if str(r["type"]).lower() == "astre" and not _vide(r["parent"])}
+        for nom, parent in parents.items():
+            if parent not in astres:
+                erreurs.append(f"Ligne {astres[nom]} ({nom}), colonne « parent » : astre « {parent} » introuvable")
+                continue
+            vus, courant = {nom}, parent
+            while courant in parents:
+                if courant in vus:
+                    erreurs.append(f"Ligne {astres[nom]} ({nom}), colonne « parent » : boucle de parents")
+                    break
+                vus.add(courant)
+                courant = parents[courant]
+    return erreurs
+
+
+def valider_valeur(champ: str, texte: str) -> Any:
+    """Valide une valeur saisie dans le gestionnaire (P3) et la convertit.
+
+    Raises:
+        ValueError: avec un message lisible si la valeur est refusée.
+    """
+    texte = str(texte).strip()
+    if champ == "couleur":
+        if not is_color_like(texte):
+            raise ValueError(f"« {texte} » n'est pas une couleur valide")
+        return texte
+    try:
+        v = _nombre(texte)
+    except ValueError:
+        raise ValueError(f"« {texte} » n'est pas un nombre") from None
+    if champ in ("masse", "distance", "periode", "rayon") and v < 0:
+        raise ValueError(f"{champ} doit être ≥ 0")
+    if champ in ("taille", "duree_vie") and v <= 0:
+        raise ValueError(f"{champ} doit être > 0")
+    return v
