@@ -406,3 +406,126 @@ def valider_valeur(champ: str, texte: str) -> Any:
     if champ in ("taille", "duree_vie") and v <= 0:
         raise ValueError(f"{champ} doit être > 0")
     return v
+
+
+# --------------------------------------------------------------------- lecture
+def _normaliser(ligne: pd.Series) -> dict[str, Any]:
+    """Ligne valide → dictionnaire de valeurs Python (nombres convertis, vides = None)."""
+    d: dict[str, Any] = {}
+    for col, x in ligne.items():
+        if _vide(x):
+            d[col] = None
+        elif col in ("type", "nom", "couleur", "parent"):
+            d[col] = str(x)
+        elif col == "actif":
+            d[col] = 1.0 if str(x).lower() in _VRAI else 0.0
+        else:
+            d[col] = _nombre(x)
+    if d.get("actif") is None:
+        d["actif"] = 1.0
+    if d.get("couleur") is None:
+        d["couleur"] = COULEUR_DEFAUT
+    if d.get("taille") is None:
+        d["taille"] = TAILLE_ASTRE if d["type"] == "astre" else TAILLE_PROJECTILE
+    return d
+
+
+def charger(chemin: str | Path, dt: float = DT_DEFAUT) -> Simulation:
+    """Lit un CSV et construit la Simulation correspondante.
+
+    Une période vide pour un astre en orbite est calculée par la troisième loi de
+    Kepler autour de son parent, ou à défaut autour des astres placés au centre.
+
+    Raises:
+        ErreurCSV: si le fichier est invalide (toutes les erreurs sont listées).
+        OSError: si le fichier ne peut pas être lu.
+    """
+    try:
+        df = _lire(chemin)
+    except pd.errors.EmptyDataError:
+        raise ErreurCSV(["Le fichier est vide."]) from None
+    except pd.errors.ParserError as e:
+        raise ErreurCSV([f"Format CSV illisible : {e}"]) from None
+    erreurs = valider(df)
+    if erreurs:
+        raise ErreurCSV(erreurs)
+
+    lignes = [_normaliser(r) for _, r in df.iterrows()]
+    lignes_astres = [l for l in lignes if l["type"].lower() == "astre"]
+    astres = {l["nom"]: (AstreElliptique if l.get("excentricite") else AstreFixe).depuis_ligne(l)
+              for l in lignes_astres}
+    for l in lignes_astres:
+        if l.get("parent"):
+            astres[l["nom"]].parent = astres[l["parent"]]
+
+    masse_centrale = sum(a.masse for a in astres.values() if a.distance == 0 and a.parent is None)
+    erreurs = []
+    for l in lignes_astres:
+        a = astres[l["nom"]]
+        if l.get("periode") is None and a.distance > 0:
+            m = a.parent.masse if a.parent is not None else masse_centrale
+            if m <= 0:
+                erreurs.append(f"{a.nom} : période vide et aucune masse centrale pour la calculer (Kepler)")
+            else:
+                a.periode = periode_kepler(a.distance, m)
+    if erreurs:
+        raise ErreurCSV(erreurs)
+
+    projectiles = [Projectile.depuis_ligne(l) for l in lignes if l["type"].lower() == "projectile"]
+    return Simulation(list(astres.values()), projectiles, dt=dt)
+
+
+# --------------------------------------------------------------------- écriture
+def sauvegarder(sim: Simulation, chemin: str | Path) -> None:
+    """Écrit la situation initiale de ``sim`` dans un CSV rechargeable (P3)."""
+    lignes = []
+    for a in sim.astres:
+        lignes.append({
+            "type": "astre", "nom": a.nom, "actif": int(a.actif), "masse": a.masse,
+            "distance": a.distance, "periode": a.periode, "phase": a.phase, "inclinaison": a.inclinaison,
+            "rayon": a.rayon, "taille": a.taille, "couleur": a.couleur,
+            "parent": a.parent.nom if a.parent is not None else "",
+            "excentricite": getattr(a, "excentricite", ""), "perihelie": getattr(a, "perihelie", ""),
+        })
+    for p in sim.projectiles:
+        lignes.append({
+            "type": "projectile", "nom": p.nom, "actif": int(p.actif), "masse": p.masse,
+            "x": p.pos0[0], "y": p.pos0[1], "z": p.pos0[2],
+            "vx": p.vit0[0], "vy": p.vit0[1], "vz": p.vit0[2],
+            "duree_vie": p.duree_vie, "t_apparition": p.t_apparition,
+            "rayon": p.rayon, "taille": p.taille, "couleur": p.couleur,
+        })
+    pd.DataFrame(lignes, columns=COLONNES + COLONNES_OPTIONNELLES).to_csv(chemin, index=False)
+
+
+def exporter_trajectoire(sim: Simulation, nom: str, chemin: str | Path) -> int:
+    """Exporte la trajectoire calculée d'un projectile, une ligne par pas (P3).
+
+    Returns:
+        Le nombre de lignes écrites.
+    """
+    p = sim.projectile(nom)
+    h = p.historique
+    df = pd.DataFrame(h, columns=["x", "y", "z", "vx", "vy", "vz"])
+    df.insert(0, "t", p.temps_historique)
+    df.insert(0, "pas", np.arange(len(df)) + (p.pas_apparition or 0))
+    df["v"] = np.linalg.norm(h[:, 3:], axis=1)
+    df.to_csv(chemin, index=False)
+    return len(df)
+
+
+# ============================================================================
+# Auto-test : python simulation.py
+# ============================================================================
+
+if __name__ == "__main__":
+    sim = charger(Path(__file__).resolve().parent.parent / "donnees" / "systeme_solaire.csv")
+    print(f"{len(sim.astres)} astres, {len(sim.projectiles)} projectiles chargés")
+    sim.avancer(1000)
+    meteore = sim.projectiles[0]
+    print(f"Après {sim.pas} pas (t = {sim.temps():.0f} j) : {meteore.nom} est « {meteore.etat} »",
+          f"(cible : {meteore.cible})" if meteore.cible else "")
+    etat = meteore.etat_a(sim.pas).copy()
+    sim.reculer(300)
+    sim.avancer(300)
+    print("Reculer puis avancer redonne le même état :", "OK" if np.allclose(meteore.etat_a(sim.pas), etat) else "ÉCHEC")
