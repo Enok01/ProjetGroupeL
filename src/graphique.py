@@ -112,3 +112,113 @@ class GraphiqueFrame(ctk.CTkFrame):
         self._label_temps = self.figure.text(0.01, 0.985, "", color=TEXTE, fontsize=9, va="top")
         self.recentrer()
         self.rafraichir(sim)
+
+    def _texte(self, texte: str, couleur: str):
+        origine = (0, 0, 0) if self.mode_3d else (0, 0)
+        return self.ax.text(*origine, " " + texte, color=couleur, fontsize=7, clip_on=True)
+
+    def _poser(self, artiste, points: np.ndarray) -> None:
+        """Met à jour les données d'un tracé à partir d'un tableau (n, 3).
+
+        En 2D, on garde x et y (vue de dessus) ; en 3D, on garde x, y et z.
+        """
+        if self.mode_3d:
+            artiste.set_data_3d(points[:, 0], points[:, 1], points[:, 2])
+        else:
+            artiste.set_data(points[:, 0], points[:, 1])
+
+    def _poser_texte(self, texte, point: np.ndarray, visible: bool) -> None:
+        texte.set_visible(visible and self.var_noms.get())
+        if visible:
+            if self.mode_3d:
+                texte.set_position_3d(tuple(point))
+            else:
+                texte.set_position(tuple(point[:2]))
+
+    # ---------------------------------------------------------- mise à jour
+    def rafraichir(self, sim) -> None:
+        """Met à jour astres, orbites et trajectoires au pas courant de ``sim``."""
+        if self.ax is None:
+            return
+        t, pas = sim.temps(), sim.pas
+        for a in sim.astres:
+            alpha = 1.0 if a.actif else 0.25
+            pos = a.position(t)
+            if a.nom in self._orbites:
+                if a.parent is not None:
+                    self._poser(self._orbites[a.nom], a.orbite(t))
+                self._orbites[a.nom].set_alpha(0.35 if a.actif else 0.1)
+            m = self._marqueurs[a.nom]
+            self._poser(m, pos[None, :])
+            m.set_alpha(alpha)
+            m.set_markerfacecolor(a.couleur if a.actif else "none")
+            self._poser_texte(self._noms[a.nom], pos, True)
+
+        for p in sim.projectiles:
+            trainee, tete = self._trainees[p.nom], self._tetes[p.nom]
+            traj = p.trajectoire(pas)
+            visible = p.actif and len(traj) > 0
+            trainee.set_visible(visible)
+            tete.set_visible(visible)
+            self._poser_texte(self._noms[p.nom], traj[-1] if visible else None, visible)
+            if not visible:
+                continue
+            self._poser(trainee, traj)
+            self._poser(tete, traj[-1:])
+            etat = p.etat_au_pas(pas)
+            choisi = p.nom == self._selection
+            trainee.set_linewidth(2.4 if choisi else 1.2)
+            if etat == "collision":
+                tete.set_marker("X")
+                tete.set_color(COULEUR_COLLISION)
+            elif etat == "expire":
+                tete.set_marker("o")
+                tete.set_color(p.couleur)
+                tete.set_markerfacecolor("none")
+            else:
+                tete.set_marker("o")
+                tete.set_color(p.couleur)
+                tete.set_markerfacecolor(p.couleur)
+            tete.set_markeredgecolor("#FFD700" if choisi else tete.get_color())
+
+        self._label_temps.set_text(f"t = {t:.1f} j  ·  pas {pas}")
+        self.canvas.draw_idle()
+
+    def recentrer(self) -> None:
+        """Cadre la vue sur tout le système (orbites et points de départ des projectiles)."""
+        if self._sim is None or self.ax is None:
+            return
+        rayons = [a.distance * (1 + getattr(a, "excentricite", 0.0)) + (a.parent.distance if a.parent else 0)
+                  for a in self._sim.astres]      # aphélie pour une ellipse
+        rayons += [p.distance_initiale() for p in self._sim.projectiles]
+        lim = (max(rayons, default=0.0) or 1.0) * MARGE
+        self.ax.set_xlim(-lim, lim)
+        self.ax.set_ylim(-lim, lim)
+        if self.mode_3d:                         # z deux fois moins haut, à la même échelle que x et y
+            self.ax.set_zlim(-lim / 2, lim / 2)
+            self.ax.set_box_aspect((1, 1, 0.5))
+            self.ax.view_init(elev=25, azim=-60)
+        self.toolbar.update()                    # le bouton « Maison » revient à ce cadrage
+        self.canvas.draw_idle()
+
+    def maj_noms(self) -> None:
+        """Affiche ou cache les noms des astres selon la case « Noms »."""
+        if self._sim is not None:
+            self.rafraichir(self._sim)
+
+    def basculer_vue(self) -> None:
+        """Passe de la vue 2D à la vue 3D (ou l'inverse) et redessine tout."""
+        self.mode_3d = not self.mode_3d
+        if self._sim is not None:
+            self.configurer(self._sim)
+
+    def selectionner(self, nom: str | None) -> None:
+        """Met en évidence la trajectoire du projectile ``nom``."""
+        self._selection = nom
+        if self._sim is not None:
+            self.rafraichir(self._sim)
+
+    def _sur_pick(self, evenement) -> None:
+        nom = getattr(evenement.artist, "nom_projectile", None)
+        if nom and self._on_selection is not None:
+            self._on_selection(nom)
