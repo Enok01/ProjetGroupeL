@@ -222,3 +222,112 @@ class GraphiqueFrame(ctk.CTkFrame):
         nom = getattr(evenement.artist, "nom_projectile", None)
         if nom and self._on_selection is not None:
             self._on_selection(nom)
+
+
+# ============================================================================
+# PanneauProjectile (P2)
+# ============================================================================
+
+FOND_PANNEAU = "#1D1E26"
+AUCUN = "(aucun)"
+
+
+def _vecteur(v: np.ndarray | None, fmt: str = ".4f") -> str:
+    return "—" if v is None else "(" + ", ".join(format(x, fmt) for x in v) + ")"
+
+
+class PanneauProjectile(ctk.CTkFrame):
+    """Informations sur le projectile sélectionné.
+
+    Choisir un nom dans la liste appelle ``on_selection(nom)`` ; le bouton d'export
+    appelle ``on_exporter()`` (P3).
+    """
+
+    LIGNES = [("etat", "État"), ("cible", "Cible"), ("age", "Âge"), ("position", "Position (UA)"),
+              ("vitesse", "Vitesse (UA/j)"), ("v", "|v|"), ("a", "|a|"), ("masse", "Masse")]
+
+    def __init__(
+        self,
+        parent,
+        on_selection: Callable[[str], None],
+        on_exporter: Callable[[], None] | None = None,
+        **kwargs,
+    ) -> None:
+        super().__init__(parent, **kwargs)
+        self._on_selection = on_selection
+        ctk.CTkLabel(self, text="Projectile", font=ctk.CTkFont(size=15, weight="bold")).pack(anchor="w", padx=10, pady=(8, 4))
+        self.choix = ctk.CTkComboBox(self, values=[AUCUN], state="readonly", command=self._choisir)
+        self.choix.set(AUCUN)
+        self.choix.pack(fill="x", padx=10)
+
+        grille = ctk.CTkFrame(self, fg_color="transparent")
+        grille.pack(fill="x", padx=10, pady=8)
+        self._valeurs: dict[str, ctk.CTkLabel] = {}
+        for i, (cle, titre) in enumerate(self.LIGNES):
+            ctk.CTkLabel(grille, text=titre, text_color="gray65", anchor="w").grid(row=i, column=0, sticky="w")
+            self._valeurs[cle] = ctk.CTkLabel(grille, text="—", anchor="w", justify="left")
+            self._valeurs[cle].grid(row=i, column=1, sticky="w", padx=(8, 0))
+
+        self.figure = Figure(figsize=(3.2, 2.4), dpi=100, facecolor=FOND_PANNEAU)
+        self.ax = self.figure.add_subplot(111, facecolor=FOND_PANNEAU)
+        self.ax.set_title("Vitesse v(t)", color=TEXTE, fontsize=9)
+        self.ax.set_xlabel("t (j)", color=TEXTE, fontsize=8)
+        self.ax.set_ylabel("|v| (UA/j)", color=TEXTE, fontsize=8)
+        self.ax.tick_params(colors=TEXTE, labelsize=7)
+        for cote in self.ax.spines.values():
+            cote.set_color("#3A3D4D")
+        self.figure.subplots_adjust(left=0.24, right=0.96, top=0.88, bottom=0.2)
+        (self._courbe,) = self.ax.plot([], [], color="#4FC3F7", lw=1.2)
+        self._curseur = self.ax.axvline(0, color="#FFD700", lw=0.8, alpha=0.8)
+        (self._point,) = self.ax.plot([], [], "o", color="#FFD700", markersize=4)
+        self.canvas = FigureCanvasTkAgg(self.figure, master=self)
+        self.canvas.get_tk_widget().pack(fill="both", expand=True, padx=6, pady=(0, 6))
+
+        if on_exporter is not None:
+            ctk.CTkButton(self, text="Exporter la trajectoire (CSV)", command=on_exporter).pack(fill="x", padx=10, pady=(0, 10))
+        self._nb_points = -1
+
+    def _choisir(self, nom: str) -> None:
+        if nom != AUCUN:
+            self._on_selection(nom)
+
+    def maj_liste(self, noms: Sequence[str], selection: str | None) -> None:
+        """Met à jour la liste déroulante des projectiles."""
+        self.choix.configure(values=list(noms) or [AUCUN])
+        self.choix.set(selection if selection in noms else AUCUN)
+        self._nb_points = -1
+
+    def afficher_infos(self, infos: dict[str, Any] | None) -> None:
+        """Affiche les informations renvoyées par ``Simulation.infos_projectile`` (ou les efface)."""
+        infos = infos or {}
+        textes = {
+            "etat": infos.get("etat", "—"),
+            "cible": infos.get("cible") or "—",
+            "age": "—" if infos.get("age") is None else f"{infos['age']:.1f} j",
+            "position": _vecteur(infos.get("position"), ".3f"),
+            "vitesse": _vecteur(infos.get("vitesse"), ".4f"),
+            "v": "—" if infos.get("v") is None else f"{infos['v']:.5f} UA/j",
+            "a": "—" if infos.get("a") is None else f"{infos['a']:.3e} UA/j²",
+            "masse": "—" if infos.get("masse") is None else f"{infos['masse']:.3g} M☉",
+        }
+        for cle, texte in textes.items():
+            self._valeurs[cle].configure(text=texte)
+        couleurs = {"actif": "#5BD67A", "collision": "#FF6B6B", "expire": "#F4B860"}
+        self._valeurs["etat"].configure(text_color=couleurs.get(textes["etat"], TEXTE))
+
+    def maj_graphique(self, t: np.ndarray, v: np.ndarray, t_courant: float) -> None:
+        """Trace |v|(t) sur tout l'historique calculé, avec un curseur au temps courant."""
+        if len(t) != self._nb_points:             # ne recadre que si de nouveaux points existent
+            self._courbe.set_data(t, v)
+            if len(t):
+                self.ax.set_xlim(t[0], max(t[-1], t[0] + 1e-9))
+                marge = 0.05 * (v.max() - v.min()) or 0.05 * max(v.max(), 1e-6)
+                self.ax.set_ylim(v.min() - marge, v.max() + marge)
+            self._nb_points = len(t)
+        self._curseur.set_xdata([t_courant, t_courant])
+        if len(t):
+            i = min(int(np.searchsorted(t, t_courant, side="right")) - 1, len(t) - 1)
+            self._point.set_data([t[max(i, 0)]], [v[max(i, 0)]])
+        else:
+            self._point.set_data([], [])
+        self.canvas.draw_idle()
