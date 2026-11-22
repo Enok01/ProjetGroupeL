@@ -331,3 +331,106 @@ class PanneauProjectile(ctk.CTkFrame):
         else:
             self._point.set_data([], [])
         self.canvas.draw_idle()
+
+
+# ============================================================================
+# FormulaireProjectile (P2)
+# ============================================================================
+
+class FormulaireProjectile(ctk.CTkToplevel):
+    """Formulaire de lancement d'un projectile.
+
+    « Lancer » valide les champs puis appelle ``on_lancer(projectile)``, qui renvoie
+    un message d'erreur ou None ; la fenêtre se ferme en cas de succès.
+    """
+
+    def __init__(
+        self,
+        parent,
+        on_lancer: Callable[[Projectile], str | None],
+        nom_propose: str = "Projectile 1",
+    ) -> None:
+        super().__init__(parent)
+        self.title("Lancer un projectile")
+        self.resizable(False, False)
+        self._on_lancer = on_lancer
+
+        champs = [("nom", "Nom", nom_propose), ("x", "x (UA)", "1.5"), ("y", "y (UA)", "0"),
+                   ("z", "z (UA)", "0"), ("vx", "vx (UA/j)", "0"), ("vy", "vy (UA/j)", "0.014"),
+                   ("vz", "vz (UA/j)", "0"),
+                   ("masse", "Masse (M☉)", "1e-12"), ("duree_vie", "Durée de vie (j)", "1000"),
+                   ("couleur", "Couleur", "#FF66CC"), ("taille", "Taille (pt)", "3")]
+
+        self.entrees: dict[str, ctk.CTkEntry] = {}
+        for i, (cle, titre, defaut) in enumerate(champs):
+            ctk.CTkLabel(self, text=titre, anchor="w").grid(row=i, column=0, sticky="w", padx=(14, 6), pady=3)
+            e = ctk.CTkEntry(self, width=160)
+            e.insert(0, defaut)
+            e.grid(row=i, column=1, padx=(0, 14), pady=3)
+            self.entrees[cle] = e
+
+        n = len(champs)
+        ctk.CTkLabel(self, text="Repère : vitesse circulaire à 1 UA ≈ 0,0172 UA/j", text_color="gray60",
+                     font=ctk.CTkFont(size=11)).grid(row=n, column=0, columnspan=2, padx=14, pady=(4, 0))
+        self.label_erreur = ctk.CTkLabel(self, text="", text_color="#FF6B6B", justify="left", wraplength=300)
+        self.label_erreur.grid(row=n + 1, column=0, columnspan=2, padx=14)
+        boutons = ctk.CTkFrame(self, fg_color="transparent")
+        boutons.grid(row=n + 2, column=0, columnspan=2, pady=(4, 12))
+        ctk.CTkButton(boutons, text="Annuler", width=100, fg_color="gray40", command=self.annuler).pack(side="left", padx=6)
+        ctk.CTkButton(boutons, text="Lancer", width=100, command=self._lancer).pack(side="left", padx=6)
+        self.bind("<Return>", lambda _e: self._lancer())
+        self.bind("<Escape>", lambda _e: self.annuler())
+        self.after(100, self._premier_plan)
+
+    def _premier_plan(self) -> None:
+        self.lift()
+        self.focus_force()
+        self.grab_set()
+
+    def valider(self) -> Projectile | list[str]:
+        """Construit le projectile à partir des champs, ou renvoie la liste des erreurs."""
+        erreurs: list[str] = []
+        valeurs: dict[str, float] = {}
+        nom = self.entrees["nom"].get().strip()
+        if not nom:
+            erreurs.append("Le nom est obligatoire.")
+        for cle, e in self.entrees.items():
+            if cle in ("nom", "couleur"):
+                continue
+            try:
+                valeurs[cle] = float(e.get().replace(",", "."))
+                if not np.isfinite(valeurs[cle]):
+                    raise ValueError
+            except ValueError:
+                erreurs.append(f"« {cle} » doit être un nombre.")
+        if valeurs.get("masse", 0) < 0:
+            erreurs.append("La masse doit être ≥ 0.")
+        for cle in ("duree_vie", "taille"):
+            if cle in valeurs and valeurs[cle] <= 0:
+                erreurs.append(f"« {cle} » doit être > 0.")
+        couleur = self.entrees["couleur"].get().strip()
+        if not is_color_like(couleur):
+            erreurs.append(f"« {couleur} » n'est pas une couleur valide.")
+        if erreurs:
+            return erreurs
+        return Projectile(
+            nom=nom, masse=valeurs["masse"],
+            pos0=np.array([valeurs["x"], valeurs["y"], valeurs["z"]]),
+            vit0=np.array([valeurs["vx"], valeurs["vy"], valeurs["vz"]]),
+            duree_vie=valeurs["duree_vie"], couleur=couleur, taille=valeurs["taille"],
+        )
+
+    def _lancer(self) -> None:
+        resultat = self.valider()
+        if isinstance(resultat, list):
+            self.label_erreur.configure(text="\n".join(resultat))
+            return
+        erreur = self._on_lancer(resultat)
+        if erreur:
+            self.label_erreur.configure(text=erreur)
+        else:
+            self.destroy()
+
+    def annuler(self) -> None:
+        """Ferme la fenêtre sans rien lancer."""
+        self.destroy()
