@@ -121,3 +121,111 @@ class LigneDuTemps(ctk.CTkFrame):
             b.configure(state=etat_hors_lecture)
         self.entree_dt.configure(state=etat_hors_lecture)
         self.bouton_arreter.configure(state="normal" if en_cours else "disabled")
+
+
+# ============================================================================
+# GestionnaireObjets
+# ============================================================================
+
+COLONNES = ["Actif", "Nom", "Type", "Masse", "Distance", "Période", "Couleur", "Taille"]
+CHAMPS_MODIFIABLES = {"Masse": "masse", "Distance": "distance", "Période": "periode",
+                      "Couleur": "couleur", "Taille": "taille"}
+"""Colonne affichée → attribut modifiable par double-clic (P3)."""
+LARGEURS = [44, 92, 66, 70, 62, 62, 52, 40]
+
+
+class GestionnaireObjets(ctk.CTkFrame):
+    """Tableau des objets de la simulation.
+
+    Cocher / décocher une case appelle ``on_activation(nom, actif)``. Un double-clic sur
+    Masse, Distance, Période, Couleur ou Taille appelle ``on_modification(nom, champ, texte)``,
+    qui renvoie un message d'erreur ou None (P3).
+    """
+
+    def __init__(
+        self,
+        parent,
+        on_activation: Callable[[str, bool], None],
+        on_modification: Callable[[str, str, str], str | None] | None = None,
+        **kwargs,
+    ) -> None:
+        super().__init__(parent, **kwargs)
+        self._on_activation = on_activation
+        self._on_modification = on_modification
+        self.cases: dict[str, tk.BooleanVar] = {}
+        self._checkboxes: dict[str, ctk.CTkCheckBox] = {}
+        self._verrouille = False
+
+        ctk.CTkLabel(self, text="Gestionnaire d'objets", font=ctk.CTkFont(size=15, weight="bold")).pack(anchor="w", padx=10, pady=(8, 2))
+        ctk.CTkLabel(self, text="Double-clic sur une valeur pour la modifier", text_color="gray60",
+                     font=ctk.CTkFont(size=11)).pack(anchor="w", padx=10)
+        entete = ctk.CTkFrame(self, fg_color="transparent")
+        entete.pack(fill="x", padx=(10, 22), pady=(6, 0))
+        for j, (titre, l) in enumerate(zip(COLONNES, LARGEURS)):
+            ctk.CTkLabel(entete, text=titre, width=l, anchor="w", font=ctk.CTkFont(size=12, weight="bold")).grid(row=0, column=j, padx=1)
+        self.tableau = ctk.CTkScrollableFrame(self)
+        self.tableau.pack(fill="both", expand=True, padx=6, pady=6)
+
+    @staticmethod
+    def _format(valeur: float | None, fmt: str) -> str:
+        return "—" if valeur is None else format(valeur, fmt)
+
+    def afficher(self, astres: Sequence, projectiles: Sequence) -> None:
+        """Reconstruit le tableau (au chargement et après l'ajout d'un projectile)."""
+        for w in self.tableau.winfo_children():
+            w.destroy()
+        self.cases.clear()
+        self._checkboxes.clear()
+        for i, objet in enumerate([*astres, *projectiles]):
+            est_astre = hasattr(objet, "periode")
+            valeurs = {
+                "Nom": objet.nom,
+                "Type": "astre" if est_astre else "projectile",
+                "Masse": self._format(objet.masse, ".3g"),
+                "Distance": self._format(objet.distance if est_astre else objet.distance_initiale(), ".3f"),
+                "Période": self._format(objet.periode, ".1f") if est_astre and objet.periode > 0 else "—",
+                "Taille": self._format(objet.taille, "g"),
+            }
+            var = tk.BooleanVar(value=objet.actif)
+            case = ctk.CTkCheckBox(self.tableau, text="", variable=var, width=LARGEURS[0], checkbox_width=18, checkbox_height=18,
+                                   command=lambda n=objet.nom, v=var: self._on_activation(n, v.get()))
+            case.grid(row=i, column=0, padx=1, pady=1)
+            if self._verrouille:
+                case.configure(state="disabled")
+            self.cases[objet.nom], self._checkboxes[objet.nom] = var, case
+            for j, colonne in enumerate(COLONNES[1:], start=1):
+                if colonne == "Couleur":
+                    cellule = ctk.CTkLabel(self.tableau, text="", width=LARGEURS[j] - 20, height=16,
+                                           fg_color=objet.couleur, corner_radius=4)
+                    cellule.grid(row=i, column=j, padx=(1, 19), pady=1)
+                else:
+                    cellule = ctk.CTkLabel(self.tableau, text=valeurs[colonne], width=LARGEURS[j], anchor="w")
+                    cellule.grid(row=i, column=j, padx=1, pady=1)
+                champ = CHAMPS_MODIFIABLES.get(colonne)
+                if champ and self._on_modification and (est_astre or champ in ("masse", "couleur", "taille")):
+                    cellule.bind("<Double-Button-1>", lambda _e, n=objet.nom, c=champ: self.modifier(n, c))
+
+    def maj_cases(self, objets: Sequence) -> None:
+        """Synchronise les cases avec l'état ``actif`` des objets."""
+        for o in objets:
+            if o.nom in self.cases and self.cases[o.nom].get() != o.actif:
+                self.cases[o.nom].set(o.actif)
+
+    def verrouiller(self, actif: bool) -> None:
+        """Bloque les cases (et l'édition) pendant la lecture."""
+        self._verrouille = actif
+        for case in self._checkboxes.values():
+            case.configure(state="disabled" if actif else "normal")
+
+    def modifier(self, nom: str, champ: str) -> None:
+        """Demande une nouvelle valeur pour ``champ`` de ``nom`` (P3)."""
+        if self._verrouille or self._on_modification is None:
+            return
+        while True:
+            texte = ctk.CTkInputDialog(title="Modifier", text=f"Nouvelle valeur de « {champ} » pour {nom} :").get_input()
+            if texte is None:
+                return
+            erreur = self._on_modification(nom, champ, texte)
+            if erreur is None:
+                return
+            messagebox.showerror("Valeur refusée", erreur)
