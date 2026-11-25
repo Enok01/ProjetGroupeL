@@ -1,4 +1,4 @@
-pandas
-numpy
-matplotlib
 customtkinter
+numpy
+pandas
+matplotlib

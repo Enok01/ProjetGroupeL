@@ -229,3 +229,253 @@ class GestionnaireObjets(ctk.CTkFrame):
             if erreur is None:
                 return
             messagebox.showerror("Valeur refusée", erreur)
+
+
+# ============================================================================
+# App : fenêtre principale
+# ============================================================================
+
+# Dans l'exécutable (PyInstaller), les données sont décompressées dans sys._MEIPASS
+RACINE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+DOSSIER_DONNEES = RACINE / "donnees"
+CSV_DEFAUT = DOSSIER_DONNEES / "systeme_solaire.csv"
+DELAI_MS = 30
+
+
+class App(ctk.CTk):
+    """Fenêtre principale : seul objet qui pilote la Simulation.
+
+    Les panneaux reçoivent à leur création les méthodes ``on_*`` à appeler ; après
+    chaque action, App modifie la Simulation puis appelle :meth:`_rafraichir`.
+    """
+
+    def __init__(self, chemin: str | Path | None = None) -> None:
+        super().__init__()
+        self.title("Simulateur de projectiles spatiaux")
+        self.geometry("1560x900")
+        self.minsize(1200, 700)
+        self.simulation: Simulation | None = None
+        self.chemin: Path | None = None
+        self.en_lecture = False
+        self.selection: str | None = None
+        self._id_boucle: str | None = None
+
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+
+        # -- barre du haut
+        haut = ctk.CTkFrame(self)
+        haut.grid(row=0, column=0, columnspan=3, sticky="ew", padx=8, pady=(8, 4))
+        self.boutons_fichier = [
+            ctk.CTkButton(haut, text="Ouvrir un CSV", width=140, command=self.on_ouvrir),
+            ctk.CTkButton(haut, text="Enregistrer la situation", width=180, command=self.on_sauvegarder),
+            ctk.CTkButton(haut, text="Lancer un projectile", width=170, command=self.on_ouvrir_formulaire),
+        ]
+        self.bouton_vue = ctk.CTkButton(haut, text="Vue 3D", width=80, command=self.on_basculer_vue)
+        for b in self.boutons_fichier:
+            b.pack(side="left", padx=4, pady=6)
+        self.bouton_vue.pack(side="left", padx=4, pady=6)  # reste actif pendant la lecture
+        self.label_fichier = ctk.CTkLabel(haut, text="", text_color="gray65")
+        self.label_fichier.pack(side="right", padx=10)
+
+        # -- panneaux
+        self.gestionnaire = GestionnaireObjets(self, on_activation=self.on_activation,
+                                               on_modification=self.on_modification, width=560)
+        self.gestionnaire.grid(row=1, column=0, sticky="nsew", padx=(8, 4), pady=4)
+        self.vue = GraphiqueFrame(self, on_selection=self.on_selection)
+        self.vue.grid(row=1, column=1, sticky="nsew", padx=4, pady=4)
+        ctk.CTkCheckBox(haut, text="Noms", variable=self.vue.var_noms, width=70,
+                        command=self.vue.maj_noms).pack(side="left", padx=8, pady=6)
+        self.panneau = PanneauProjectile(self, on_selection=self.on_selection, on_exporter=self.on_exporter, width=320)
+        self.panneau.grid(row=1, column=2, sticky="nsew", padx=(4, 8), pady=4)
+        self.ligne_temps = LigneDuTemps(
+            self, on_avancer=self.on_avancer, on_reculer=self.on_reculer, on_jouer=self.on_jouer,
+            on_arreter=self.on_arreter, on_reinitialiser=self.on_reinitialiser, on_dt=self.on_dt,
+        )
+        self.ligne_temps.grid(row=2, column=0, columnspan=3, sticky="ew", padx=8, pady=(4, 8))
+
+        self.protocol("WM_DELETE_WINDOW", self._fermer)
+        if not self.charger_csv(chemin or CSV_DEFAUT):
+            self.after(0, self._fermer)
+
+    # ----------------------------------------------------------- chargement
+    def charger_csv(self, chemin: str | Path) -> bool:
+        """Charge un CSV ; en cas d'erreur, l'affiche et garde la simulation actuelle."""
+        dt = self.simulation.dt if self.simulation else DT_DEFAUT
+        try:
+            sim = charger(chemin, dt)
+        except ErreurCSV as e:
+            messagebox.showerror("Fichier CSV invalide", f"{Path(chemin).name} :\n\n" + "\n".join(e.erreurs[:20]))
+            return False
+        except OSError as e:
+            messagebox.showerror("Lecture impossible", str(e))
+            return False
+        self.on_arreter()
+        self.simulation, self.chemin = sim, Path(chemin)
+        self.selection = sim.projectiles[0].nom if sim.projectiles else None
+        self.label_fichier.configure(text=f"{self.chemin.name}  ·  {len(sim.astres)} astres, {len(sim.projectiles)} projectiles")
+        self.ligne_temps.set_dt(sim.dt)
+        self._reconstruire()
+        return True
+
+    def _reconstruire(self) -> None:
+        """Recrée le contenu des panneaux quand la liste d'objets change."""
+        sim = self.simulation
+        self.gestionnaire.afficher(sim.astres, sim.projectiles)
+        self.panneau.maj_liste([p.nom for p in sim.projectiles], self.selection)
+        self.vue.configurer(sim)
+        self.vue.selectionner(self.selection)
+        self._rafraichir()
+
+    def _rafraichir(self) -> None:
+        """Met à jour tous les panneaux d'après l'état de la Simulation."""
+        sim = self.simulation
+        self.ligne_temps.maj_temps(sim.temps(), sim.pas, sim.pas_max)
+        self.vue.rafraichir(sim)
+        if self.selection is not None:
+            self.panneau.afficher_infos(sim.infos_projectile(self.selection))
+            self.panneau.maj_graphique(*sim.serie_vitesse(self.selection), sim.temps())
+        else:
+            self.panneau.afficher_infos(None)
+            self.panneau.maj_graphique([], [], 0.0)
+
+    # ------------------------------------------------------------ callbacks
+    def on_ouvrir(self) -> None:
+        chemin = filedialog.askopenfilename(title="Ouvrir une situation", initialdir=DOSSIER_DONNEES,
+                                            filetypes=[("CSV", "*.csv"), ("Tous les fichiers", "*.*")])
+        if chemin:
+            self.charger_csv(chemin)
+
+    def on_sauvegarder(self) -> None:
+        chemin = filedialog.asksaveasfilename(title="Enregistrer la situation initiale", defaultextension=".csv",
+                                              initialdir=DOSSIER_DONNEES, filetypes=[("CSV", "*.csv")])
+        if chemin:
+            sauvegarder(self.simulation, chemin)
+
+    def on_activation(self, nom: str, actif: bool) -> None:
+        if self.en_lecture:                       # sécurité : les cases sont déjà verrouillées
+            self.gestionnaire.maj_cases(self.simulation.objets())
+            return
+        self.simulation.activer(nom, actif)
+        self._rafraichir()
+
+    def on_modification(self, nom: str, champ: str, texte: str) -> str | None:
+        """Modifie une propriété depuis le gestionnaire (P3) ; renvoie un message d'erreur ou None."""
+        try:
+            valeur = valider_valeur(champ, texte)
+        except ValueError as e:
+            return str(e)
+        self.simulation.modifier(nom, champ, valeur)
+        self._reconstruire()
+        return None
+
+    def on_avancer(self, n: int) -> None:
+        self.simulation.avancer(n)
+        self._rafraichir()
+
+    def on_reculer(self, n: int) -> None:
+        self.simulation.reculer(n)
+        self._rafraichir()
+
+    def on_jouer(self) -> None:
+        if self.en_lecture:
+            return
+        self.en_lecture = True
+        self.ligne_temps.set_lecture(True)
+        self.gestionnaire.verrouiller(True)
+        for b in self.boutons_fichier:
+            b.configure(state="disabled")
+        self._boucle()
+
+    def on_arreter(self) -> None:
+        self.en_lecture = False
+        if self._id_boucle is not None:
+            self.after_cancel(self._id_boucle)
+            self._id_boucle = None
+        self.ligne_temps.set_lecture(False)
+        self.gestionnaire.verrouiller(False)
+        for b in self.boutons_fichier:
+            b.configure(state="normal")
+
+    def _boucle(self) -> None:
+        """Lecture : avance de quelques pas puis se reprogramme avec after()."""
+        if not self.en_lecture:
+            return
+        self.simulation.avancer(self.ligne_temps.vitesse())
+        self._rafraichir()
+        self._id_boucle = self.after(DELAI_MS, self._boucle)
+
+    def on_reinitialiser(self) -> None:
+        self.on_arreter()
+        self.simulation.reinitialiser()
+        self._rafraichir()
+
+    def on_dt(self, texte: str) -> None:
+        try:
+            dt = float(texte.replace(",", "."))
+            if not dt > 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Pas de temps invalide", "dt doit être un nombre de jours strictement positif.")
+            self.ligne_temps.set_dt(self.simulation.dt)
+            return
+        self.simulation.definir_dt(dt)
+        self.ligne_temps.set_dt(dt)
+        self._rafraichir()
+
+    def on_basculer_vue(self) -> None:
+        """Bascule la vue centrale entre 2D et 3D et met à jour le texte du bouton."""
+        self.vue.basculer_vue()
+        self.bouton_vue.configure(text="Vue 2D" if self.vue.mode_3d else "Vue 3D")
+
+    def on_ouvrir_formulaire(self) -> None:
+        noms = {o.nom for o in self.simulation.objets()}
+        i = 1
+        while f"Projectile {i}" in noms:
+            i += 1
+        FormulaireProjectile(self, on_lancer=self.on_lancer, nom_propose=f"Projectile {i}")
+
+    def on_lancer(self, projectile: Projectile) -> str | None:
+        """Ajoute un projectile au temps courant ; renvoie un message d'erreur ou None."""
+        try:
+            self.simulation.ajouter_projectile(projectile)
+        except ValueError as e:
+            return str(e)
+        self.selection = projectile.nom
+        self._reconstruire()
+        return None
+
+    def on_selection(self, nom: str) -> None:
+        self.selection = nom
+        self.panneau.maj_liste([p.nom for p in self.simulation.projectiles], nom)
+        self.vue.selectionner(nom)
+        self._rafraichir()
+
+    def on_exporter(self) -> None:
+        if self.selection is None:
+            messagebox.showinfo("Exporter", "Choisissez d'abord un projectile.")
+            return
+        chemin = filedialog.asksaveasfilename(title="Exporter la trajectoire", defaultextension=".csv",
+                                              initialfile=f"trajectoire_{self.selection}.csv", filetypes=[("CSV", "*.csv")])
+        if chemin:
+            n = exporter_trajectoire(self.simulation, self.selection, chemin)
+            messagebox.showinfo("Exporter", f"{n} pas exportés dans {Path(chemin).name}.")
+
+    def _fermer(self) -> None:
+        self.en_lecture = False
+        if self._id_boucle is not None:
+            self.after_cancel(self._id_boucle)
+        self.quit()
+        self.destroy()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Simulateur de projectiles spatiaux")
+    parser.add_argument("csv", nargs="?", help="situation initiale (défaut : système solaire)")
+    args = parser.parse_args()
+    ctk.set_appearance_mode("dark")
+    App(args.csv).mainloop()
+
+
+if __name__ == "__main__":
+    main()
