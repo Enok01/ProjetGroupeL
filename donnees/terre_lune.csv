@@ -1,0 +1,5 @@
+type,nom,actif,masse,distance,periode,phase,x,y,vx,vy,duree_vie,rayon,taille,couleur,inclinaison,z,vz,excentricite,perihelie
+astre,Terre,1,3.003e-06,0,0,0,,,,,,0.0001,14,#2E86DE,0.0,,,,
+astre,Lune,1,3.69e-08,0.00257,27.32,4.73,,,,,,4e-05,6,#CFCFCF,0.0897,,,0.0549,0.0
+projectile,Satellite,1,1e-12,,,,0.0004,0,0,0.0014905,60,0,3,#FFD700,,0,0,,
+projectile,Navette,1,1e-12,,,,-0.0003,0,0,-0.0023032,30,0,3,#FF6B6B,,0,0,,
