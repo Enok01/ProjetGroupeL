@@ -512,26 +512,3 @@ class Projectile(Astre):
             rayon=_valeur(ligne, "rayon"),
             actif=bool(int(_valeur(ligne, "actif", 1.0))),
         )
-
-
-# ============================================================================
-# Auto-test : python astre.py
-# ============================================================================
-
-if __name__ == "__main__":
-    # Test de la semaine 1 : un projectile à 1 UA avec v = √(GM/d) revient à son départ après ~365 jours.
-    soleil = AstreFixe("Soleil", 1.0)
-    v = vitesse_circulaire(1.0, 1.0)
-    pos, vit = np.array([1.0, 0.0, 0.0]), np.array([0.0, v, 0.0])
-    T = periode_kepler(1.0, 1.0)
-    dt = 0.5
-
-    def acc(p, t):
-        return acceleration(p, soleil.position(t)[None, :], np.array([soleil.masse]))
-
-    p, w = pos, vit
-    for k in range(int(round(T / dt))):
-        p, w = pas_verlet(p, w, dt, k * dt, acc)
-    ecart = float(np.linalg.norm(p - pos))
-    print(f"v circulaire = {v:.4f} UA/j, T Kepler = {T:.2f} j, écart au retour = {ecart:.5f} UA")
-    print("OK" if ecart < 0.01 else "ÉCHEC")

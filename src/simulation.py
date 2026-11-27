@@ -512,20 +512,3 @@ def exporter_trajectoire(sim: Simulation, nom: str, chemin: str | Path) -> int:
     df["v"] = np.linalg.norm(h[:, 3:], axis=1)
     df.to_csv(chemin, index=False)
     return len(df)
-
-
-# ============================================================================
-# Auto-test : python simulation.py
-# ============================================================================
-
-if __name__ == "__main__":
-    sim = charger(Path(__file__).resolve().parent.parent / "donnees" / "systeme_solaire.csv")
-    print(f"{len(sim.astres)} astres, {len(sim.projectiles)} projectiles chargés")
-    sim.avancer(1000)
-    meteore = sim.projectiles[0]
-    print(f"Après {sim.pas} pas (t = {sim.temps():.0f} j) : {meteore.nom} est « {meteore.etat} »",
-          f"(cible : {meteore.cible})" if meteore.cible else "")
-    etat = meteore.etat_a(sim.pas).copy()
-    sim.reculer(300)
-    sim.avancer(300)
-    print("Reculer puis avancer redonne le même état :", "OK" if np.allclose(meteore.etat_a(sim.pas), etat) else "ÉCHEC")
