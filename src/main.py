@@ -1,17 +1,14 @@
-"""Interface principale et intégration (membre C).
+"""Interface principale et intégration .
 
 Contient App (fenêtre principale, seul contrôleur de la Simulation),
 LigneDuTemps et GestionnaireObjets.
 
-Usage :
-    python main.py                     # système solaire par défaut
-    python main.py mon_fichier.csv     # autre situation initiale
+
 """
 
 from __future__ import annotations
 
 import argparse
-import sys
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -25,9 +22,8 @@ from simulation import (DT_DEFAUT, ErreurCSV, Simulation, charger, exporter_traj
                         sauvegarder, valider_valeur)
 
 
-# ============================================================================
+
 # LigneDuTemps
-# ============================================================================
 
 VITESSES = ["1", "2", "5", "10", "20", "50"]
 """Choix du nombre de pas calculés par image pendant la lecture."""
@@ -123,9 +119,7 @@ class LigneDuTemps(ctk.CTkFrame):
         self.bouton_arreter.configure(state="normal" if en_cours else "disabled")
 
 
-# ============================================================================
 # GestionnaireObjets
-# ============================================================================
 
 COLONNES = ["Actif", "Nom", "Type", "Masse", "Distance", "Période", "Couleur", "Taille"]
 CHAMPS_MODIFIABLES = {"Masse": "masse", "Distance": "distance", "Période": "periode",
@@ -231,13 +225,9 @@ class GestionnaireObjets(ctk.CTkFrame):
             messagebox.showerror("Valeur refusée", erreur)
 
 
-# ============================================================================
 # App : fenêtre principale
-# ============================================================================
 
-# Dans l'exécutable (PyInstaller), les données sont décompressées dans sys._MEIPASS
-RACINE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
-DOSSIER_DONNEES = RACINE / "donnees"
+DOSSIER_DONNEES = Path(__file__).resolve().parent.parent / "donnees"
 CSV_DEFAUT = DOSSIER_DONNEES / "systeme_solaire.csv"
 DELAI_MS = 30
 
@@ -298,7 +288,7 @@ class App(ctk.CTk):
         if not self.charger_csv(chemin or CSV_DEFAUT):
             self.after(0, self._fermer)
 
-    # ----------------------------------------------------------- chargement
+    # chargement
     def charger_csv(self, chemin: str | Path) -> bool:
         """Charge un CSV ; en cas d'erreur, l'affiche et garde la simulation actuelle."""
         dt = self.simulation.dt if self.simulation else DT_DEFAUT
@@ -339,7 +329,7 @@ class App(ctk.CTk):
             self.panneau.afficher_infos(None)
             self.panneau.maj_graphique([], [], 0.0)
 
-    # ------------------------------------------------------------ callbacks
+    # callbacks
     def on_ouvrir(self) -> None:
         chemin = filedialog.askopenfilename(title="Ouvrir une situation", initialdir=DOSSIER_DONNEES,
                                             filetypes=[("CSV", "*.csv"), ("Tous les fichiers", "*.*")])

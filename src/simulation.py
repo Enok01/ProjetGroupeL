@@ -1,9 +1,4 @@
-"""Simulation et données (membre B).
-
-Contient la classe Simulation (temps, collisions, historique) et les fonctions
-du chargeur CSV (charger, valider, sauvegarder, exporter_trajectoire).
-Dépend seulement de astre.py.
-"""
+"""Simulation (temps, collisions, historique) et lecture, validation et écriture des fichiers CSV."""
 
 from __future__ import annotations
 
@@ -19,31 +14,29 @@ from astre import (ACTIF, COLLISION, EN_ATTENTE, EXPIRE, Astre, AstreElliptique,
                    acceleration, pas_verlet, periode_kepler)
 
 
-# ============================================================================
 # Simulation
-# ============================================================================
 
+# Pas de temps par défaut (jours)
 DT_DEFAUT: float = 0.5
-"""Pas de temps par défaut (jours)."""
 
 _EPS_T = 1e-9
 
 
 class Simulation:
-    """Simulation pas à pas en 3D (la 2D est le cas z = 0).
+    """
+    Simulation pas à pas en 3D (la 2D est le cas z = 0).
 
-    Les astres suivent leur orbite par formule ; seuls les projectiles actifs
-    sont intégrés. Chaque pas calculé est conservé : ``pas`` est le pas affiché,
-    ``pas_max`` le dernier pas déjà calculé. Avancer quand ``pas < pas_max``
-    relit l'historique ; toute modification (activation, dt, nouveau projectile…)
-    efface d'abord le futur déjà calculé pour rester cohérente.
+    Les astres suivent leur orbite par formule ; seuls les projectiles actifs sont calculés.
+    Chaque pas calculé est gardé : pas est le pas affiché, pas_max le dernier pas déjà calculé.
+    Avancer quand pas < pas_max relit l'historique. Toute modification (activation, dt,
+    nouveau projectile) efface d'abord les pas déjà calculés après le pas courant.
 
-    Attributes:
-        astres: astres fixes (positions analytiques).
-        projectiles: projectiles intégrés numériquement.
-        dt: pas de temps (jours) utilisé pour les prochains pas calculés.
-        pas: pas courant.
-        pas_max: dernier pas déjà calculé.
+    Attributs :
+        astres : astres (positions données par une formule).
+        projectiles : projectiles (positions calculées pas à pas).
+        dt : pas de temps (jours) des prochains pas calculés.
+        pas : pas courant.
+        pas_max : dernier pas déjà calculé.
     """
 
     def __init__(
@@ -63,13 +56,22 @@ class Simulation:
             raise ValueError(f"Noms en double : {', '.join(sorted(doublons))}")
         self.reinitialiser()
 
-    # ------------------------------------------------------------- temps
+    # temps
     def temps(self, pas: int | None = None) -> float:
-        """Temps simulé (jours) au pas ``pas`` (par défaut le pas courant)."""
+        """
+        Temps simulé au pas demandé.
+
+        :param pas: numéro du pas (le pas courant par défaut)
+        :return: le temps (jours)
+        """
         return self._temps[self.pas if pas is None else pas]
 
     def avancer(self, n: int = 1) -> None:
-        """Avance de ``n`` pas, en relisant l'historique s'il existe, sinon en calculant."""
+        """
+        Avance de n pas : relit l'historique s'il existe, sinon calcule le pas suivant.
+
+        :param n: nombre de pas
+        """
         for _ in range(max(0, int(n))):
             if self.pas < self.pas_max:
                 self.pas += 1
@@ -77,7 +79,11 @@ class Simulation:
                 self._calculer_pas()
 
     def reculer(self, n: int = 1) -> None:
-        """Recule de ``n`` pas (sans descendre sous 0) ; rien n'est recalculé."""
+        """
+        Recule de n pas sans descendre sous 0 ; rien n'est recalculé.
+
+        :param n: nombre de pas
+        """
         self.pas = max(0, self.pas - max(0, int(n)))
 
     def reinitialiser(self) -> None:
@@ -90,40 +96,69 @@ class Simulation:
         self._demarrer_projectiles()
 
     def definir_dt(self, dt: float) -> None:
-        """Change le pas de temps ; le futur déjà calculé est effacé."""
+        """
+        Change le pas de temps ; les pas déjà calculés après le pas courant sont effacés.
+
+        :param dt: nouveau pas de temps (jours), > 0
+        """
         if dt <= 0:
             raise ValueError("dt doit être strictement positif")
         self._tronquer()
         self.dt = float(dt)
 
-    # ------------------------------------------------------------ objets
+    # objets
     def objets(self) -> list[Astre]:
-        """Astres puis projectiles, dans l'ordre d'affichage."""
+        """
+        Astres puis projectiles, dans l'ordre d'affichage.
+
+        :return: la liste des objets
+        """
         return [*self.astres, *self.projectiles]
 
     def objet(self, nom: str) -> Astre:
-        """Renvoie l'objet nommé ``nom`` (KeyError s'il n'existe pas)."""
+        """
+        Cherche un objet par son nom (KeyError s'il n'existe pas).
+
+        :param nom: nom de l'objet
+        :return: l'objet trouvé
+        """
         for o in self.objets():
             if o.nom == nom:
                 return o
         raise KeyError(nom)
 
     def projectile(self, nom: str) -> Projectile:
-        """Renvoie le projectile nommé ``nom`` (KeyError sinon)."""
+        """
+        Cherche un projectile par son nom (KeyError sinon).
+
+        :param nom: nom du projectile
+        :return: le projectile trouvé
+        """
         o = self.objet(nom)
         if not isinstance(o, Projectile):
             raise KeyError(f"{nom} n'est pas un projectile")
         return o
 
     def activer(self, nom: str, actif: bool) -> None:
-        """Active ou désactive un objet ; le futur déjà calculé est effacé."""
+        """
+        Active ou désactive un objet ; les pas calculés après le pas courant sont effacés.
+
+        :param nom: nom de l'objet
+        :param actif: nouvel état de la case
+        """
         o = self.objet(nom)
         if o.actif != bool(actif):
             self._tronquer()
             o.actif = bool(actif)
 
     def modifier(self, nom: str, champ: str, valeur: Any) -> None:
-        """Modifie une propriété (valeur déjà validée) ; le futur déjà calculé est effacé."""
+        """
+        Modifie une propriété (valeur déjà validée) ; les pas calculés après le pas courant sont effacés.
+
+        :param nom: nom de l'objet
+        :param champ: nom de l'attribut (masse, distance, periode, couleur ou taille)
+        :param valeur: nouvelle valeur
+        """
         o = self.objet(nom)
         if not hasattr(o, champ):
             raise AttributeError(f"{nom} n'a pas de propriété « {champ} »")
@@ -131,7 +166,11 @@ class Simulation:
         setattr(o, champ, valeur)
 
     def ajouter_projectile(self, projectile: Projectile) -> None:
-        """Lance un projectile au temps courant (formulaire P2)."""
+        """
+        Lance un projectile au temps courant (formulaire Lancer un projectile).
+
+        :param projectile: le projectile à ajouter
+        """
         if any(o.nom == projectile.nom for o in self.objets()):
             raise ValueError(f"Le nom « {projectile.nom} » est déjà utilisé")
         self._tronquer()
@@ -141,21 +180,39 @@ class Simulation:
 
     # ---------------------------------------------------------- physique
     def positions_astres(self, t: float, seulement_actifs: bool = False) -> np.ndarray:
-        """Positions des astres au temps ``t``, forme (k, 3)."""
+        """
+        Positions des astres au temps t.
+
+        :param t: temps (jours)
+        :param seulement_actifs: ne garder que les astres cochés
+        :return: les positions, forme (k, 3)
+        """
+        # numpy.array (empile les positions en un tableau (k, 3)) : https://numpy.org/doc/stable/reference/generated/numpy.array.html
         astres = [a for a in self.astres if a.actif or not seulement_actifs]
         if not astres:
             return np.empty((0, 3))
         return np.array([a.position(t) for a in astres])
 
     def _masses_actives(self) -> np.ndarray:
+        """
+        Masses des astres cochés.
+
+        :return: les masses, forme (k,)
+        """
         return np.array([a.masse for a in self.astres if a.actif])
 
     def acceleration(self, p: np.ndarray, t: float) -> np.ndarray:
-        """Accélération due aux astres actifs au point ``p`` et au temps ``t``."""
+        """
+        Accélération due aux astres actifs au point p et au temps t.
+
+        :param p: position (UA), forme (3,)
+        :param t: temps (jours)
+        :return: l'accélération (UA/j²), forme (3,)
+        """
         return acceleration(p, self.positions_astres(t, True), self._masses_actives())
 
     def _calculer_pas(self) -> None:
-        """Calcule le pas ``pas_max + 1`` pour tous les projectiles en vol."""
+        """Calcule le pas pas_max + 1 pour tous les projectiles en vol."""
         t, dt = self.temps(), self.dt
         t1 = t + dt
         M = self._masses_actives()
@@ -170,7 +227,8 @@ class Simulation:
             pos, vit = etat[:3], etat[3:]
             if p.actif:
                 pos, vit = pas_verlet(pos, vit, dt, t, acc)
-            p.ajouter_etat(pos, vit, t1)          # inactif : état figé, mais l'historique reste aligné
+            # Inactif : l'état reste figé, mais on ajoute quand même une ligne pour garder l'historique aligné
+            p.ajouter_etat(pos, vit, t1)
             cible = self._collision(pos, t1, p) if p.actif else None
             if cible is not None:
                 p.terminer(COLLISION, cible)
@@ -183,7 +241,15 @@ class Simulation:
         self._demarrer_projectiles()
 
     def _collision(self, p: np.ndarray, t: float, projectile: Projectile | None = None) -> str | None:
-        """Nom de l'astre actif le plus proche dont le rayon de collision contient ``p``, sinon None."""
+        """
+        Cherche l'astre actif le plus proche dont le rayon de collision contient le point p.
+
+        :param p: position du projectile (UA), forme (3,)
+        :param t: temps (jours)
+        :param projectile: le projectile, pour ajouter son propre rayon
+        :return: le nom de l'astre percuté, ou None
+        """
+        # numpy.linalg.norm (distance entre deux points) : https://numpy.org/doc/stable/reference/generated/numpy.linalg.norm.html
         rayon_proj = projectile.rayon if projectile is not None else 0.0
         meilleur, d_min = None, np.inf
         for a in self.astres:
@@ -194,7 +260,7 @@ class Simulation:
                 meilleur, d_min = a.nom, d
         return meilleur
 
-    # ------------------------------------------------------- historique
+    # historique
     def _tronquer(self) -> None:
         """Efface les pas calculés après le pas courant."""
         if self.pas < self.pas_max:
@@ -204,7 +270,7 @@ class Simulation:
             self.pas_max = self.pas
 
     def _demarrer_projectiles(self) -> None:
-        """Fait apparaître les projectiles dont l'heure est venue (uniquement au dernier pas calculé)."""
+        """Fait apparaître les projectiles dont l'heure est venue (seulement au dernier pas calculé)."""
         if self.pas != self.pas_max:
             return
         t = self.temps()
@@ -212,13 +278,19 @@ class Simulation:
             if not p.est_apparu and p.t_apparition <= t + _EPS_T:
                 p.demarrer(self.pas, t)
 
-    # ---------------------------------------------------------- lecture
+    # lecture
     def infos_projectile(self, nom: str, pas: int | None = None) -> dict[str, Any]:
-        """Informations d'un projectile au pas ``pas`` (pas courant par défaut).
+        """
+        Informations d'un projectile pour le panneau Projectile.
 
         Clés : nom, masse, etat, cible, t, age, position, vitesse, v, acceleration, a.
         Les grandeurs vectorielles valent None si le projectile n'est pas encore apparu.
+
+        :param nom: nom du projectile
+        :param pas: numéro du pas (le pas courant par défaut)
+        :return: le dictionnaire d'informations
         """
+        # numpy.linalg.norm (norme de la vitesse et de l'accélération) : https://numpy.org/doc/stable/reference/generated/numpy.linalg.norm.html
         p = self.projectile(nom)
         pas = self.pas if pas is None else pas
         etat = p.etat_au_pas(pas)
@@ -242,24 +314,28 @@ class Simulation:
         return infos
 
     def serie_vitesse(self, nom: str) -> tuple[np.ndarray, np.ndarray]:
-        """Temps (jours) et norme de la vitesse (UA/j) de tout l'historique calculé du projectile."""
+        """
+        Temps et norme de la vitesse sur tout l'historique calculé, pour le graphique v(t).
+
+        :param nom: nom du projectile
+        :return: le couple (temps en jours, |v| en UA/j)
+        """
+        # numpy.linalg.norm avec axis=1 (une norme par ligne) : https://numpy.org/doc/stable/reference/generated/numpy.linalg.norm.html
         p = self.projectile(nom)
         h = p.historique
         return p.temps_historique.copy(), np.linalg.norm(h[:, 3:], axis=1)
 
 
-# ============================================================================
-# Chargeur CSV
-# ============================================================================
+# Fichiers CSV
 
+# Colonnes obligatoires, dans l'ordre du format 
 COLONNES: list[str] = [
     "type", "nom", "actif", "masse", "distance", "periode", "phase",
     "x", "y", "vx", "vy", "duree_vie", "rayon", "taille", "couleur",
 ]
-"""Colonnes obligatoires (dans l'ordre du format de référence)."""
 
+# Colonnes facultatives : lunes, apparition différée, 3D et ellipses (vides = 0)
 COLONNES_OPTIONNELLES: list[str] = ["parent", "t_apparition", "inclinaison", "z", "vz", "excentricite", "perihelie"]
-"""Colonnes facultatives : lunes (P3), apparition différée, 3D et ellipses (vides = 0)."""
 
 TAILLE_ASTRE, TAILLE_PROJECTILE = 6.0, 3.0
 COULEUR_DEFAUT = "#FFFFFF"
@@ -269,20 +345,30 @@ _FAUX = {"0", "false", "faux", "non", "no"}
 
 
 class ErreurCSV(ValueError):
-    """Fichier CSV invalide ; ``erreurs`` contient un message par problème trouvé."""
+    """Fichier CSV invalide ; erreurs contient un message par problème trouvé."""
 
     def __init__(self, erreurs: list[str]) -> None:
         super().__init__("\n".join(erreurs))
         self.erreurs = erreurs
 
 
-# ---------------------------------------------------------------- utilitaires
 def _vide(x: Any) -> bool:
+    """
+    Vrai si une case du CSV est vide.
+
+    :param x: valeur de la case
+    :return: True si la case est vide
+    """
     return x is None or (isinstance(x, float) and math.isnan(x)) or str(x).strip() == ""
 
 
 def _nombre(x: Any) -> float:
-    """Convertit en float fini ; ValueError sinon."""
+    """
+    Convertit une case en nombre fini (ValueError sinon).
+
+    :param x: valeur de la case
+    :return: le nombre
+    """
     v = float(str(x).strip())
     if not math.isfinite(v):
         raise ValueError
@@ -290,19 +376,30 @@ def _nombre(x: Any) -> float:
 
 
 def _lire(chemin: str | Path) -> pd.DataFrame:
+    """
+    Lit le fichier CSV en texte, noms de colonnes en minuscules et espaces retirés.
+
+    :param chemin: chemin du fichier
+    :return: le tableau lu
+    """
+    # pandas.read_csv (lit le fichier dans un DataFrame) : https://pandas.pydata.org/docs/reference/api/pandas.read_csv.html
+    # pandas.DataFrame.apply (applique une fonction à chaque colonne) : https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.apply.html
+    # pandas.Series.str.strip (retire les espaces autour du texte) : https://pandas.pydata.org/docs/reference/api/pandas.Series.str.strip.html
     df = pd.read_csv(chemin, dtype=str, keep_default_na=False, skipinitialspace=True)
     df.columns = [str(c).strip().lower() for c in df.columns]
     return df.apply(lambda col: col.str.strip())
 
 
-# ------------------------------------------------------------------ validation
 def valider(df: pd.DataFrame) -> list[str]:
-    """Vérifie un tableau lu depuis le CSV.
-
-    Returns:
-        La liste des erreurs (vide si le tableau est valide). Chaque message indique
-        la ligne du fichier (en-tête = ligne 1) et la colonne fautive.
     """
+    Vérifie un tableau lu depuis le CSV. Chaque message indique la ligne du fichier
+    (en-tête = ligne 1) et la colonne fautive.
+
+    :param df: le tableau lu
+    :return: la liste des erreurs (vide si le tableau est valide)
+    """
+    # pandas.DataFrame.iterrows (parcourt les lignes) : https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.iterrows.html
+    # matplotlib.colors.is_color_like (vrai si matplotlib reconnaît la couleur) : https://matplotlib.org/stable/api/_as_gen/matplotlib.colors.is_color_like.html
     erreurs: list[str] = []
     manquantes = [c for c in COLONNES if c not in df.columns]
     if manquantes:
@@ -369,7 +466,8 @@ def valider(df: pd.DataFrame) -> list[str]:
             nombre("duree_vie", True, 0.0, strict=True)
             nombre("t_apparition", False, 0.0)
 
-    if "parent" in df.columns:                      # lunes (P3) : parent existant, sans cycle
+    # Lunes : le parent doit exister et il ne doit pas y avoir de boucle de parents
+    if "parent" in df.columns:
         parents = {str(r["nom"]): str(r["parent"]) for _, r in df.iterrows()
                    if str(r["type"]).lower() == "astre" and not _vide(r["parent"])}
         for nom, parent in parents.items():
@@ -387,11 +485,14 @@ def valider(df: pd.DataFrame) -> list[str]:
 
 
 def valider_valeur(champ: str, texte: str) -> Any:
-    """Valide une valeur saisie dans le gestionnaire (P3) et la convertit.
-
-    Raises:
-        ValueError: avec un message lisible si la valeur est refusée.
     """
+    Valide une valeur saisie par double-clic dans le gestionnaire et la convertit.
+
+    :param champ: nom de l'attribut modifié
+    :param texte: texte saisi
+    :return: la valeur convertie (ValueError avec un message lisible si elle est refusée)
+    """
+    # matplotlib.colors.is_color_like (vrai si matplotlib reconnaît la couleur) : https://matplotlib.org/stable/api/_as_gen/matplotlib.colors.is_color_like.html
     texte = str(texte).strip()
     if champ == "couleur":
         if not is_color_like(texte):
@@ -408,9 +509,14 @@ def valider_valeur(champ: str, texte: str) -> Any:
     return v
 
 
-# --------------------------------------------------------------------- lecture
 def _normaliser(ligne: pd.Series) -> dict[str, Any]:
-    """Ligne valide → dictionnaire de valeurs Python (nombres convertis, vides = None)."""
+    """
+    Transforme une ligne valide en dictionnaire de valeurs Python (nombres convertis, vides = None).
+
+    :param ligne: ligne du tableau (pandas Series)
+    :return: le dictionnaire
+    """
+    # pandas.Series.items (parcourt les paires colonne, valeur) : https://pandas.pydata.org/docs/reference/api/pandas.Series.items.html
     d: dict[str, Any] = {}
     for col, x in ligne.items():
         if _vide(x):
@@ -431,15 +537,18 @@ def _normaliser(ligne: pd.Series) -> dict[str, Any]:
 
 
 def charger(chemin: str | Path, dt: float = DT_DEFAUT) -> Simulation:
-    """Lit un CSV et construit la Simulation correspondante.
-
-    Une période vide pour un astre en orbite est calculée par la troisième loi de
-    Kepler autour de son parent, ou à défaut autour des astres placés au centre.
-
-    Raises:
-        ErreurCSV: si le fichier est invalide (toutes les erreurs sont listées).
-        OSError: si le fichier ne peut pas être lu.
     """
+    Lit un CSV et construit la Simulation correspondante.
+
+    Une période vide pour un astre en orbite est calculée par la troisième loi de Kepler
+    autour de son parent, ou à défaut autour des astres placés au centre.
+
+    :param chemin: chemin du fichier
+    :param dt: pas de temps (jours)
+    :return: la simulation (ErreurCSV si le fichier est invalide, OSError s'il ne peut pas être lu)
+    """
+    # pandas.errors.EmptyDataError (fichier vide) : https://pandas.pydata.org/docs/reference/api/pandas.errors.EmptyDataError.html
+    # pandas.errors.ParserError (fichier mal formé) : https://pandas.pydata.org/docs/reference/api/pandas.errors.ParserError.html
     try:
         df = _lire(chemin)
     except pd.errors.EmptyDataError:
@@ -452,6 +561,7 @@ def charger(chemin: str | Path, dt: float = DT_DEFAUT) -> Simulation:
 
     lignes = [_normaliser(r) for _, r in df.iterrows()]
     lignes_astres = [l for l in lignes if l["type"].lower() == "astre"]
+    # Une excentricité remplie donne un AstreElliptique, sinon un AstreFixe
     astres = {l["nom"]: (AstreElliptique if l.get("excentricite") else AstreFixe).depuis_ligne(l)
               for l in lignes_astres}
     for l in lignes_astres:
@@ -475,9 +585,15 @@ def charger(chemin: str | Path, dt: float = DT_DEFAUT) -> Simulation:
     return Simulation(list(astres.values()), projectiles, dt=dt)
 
 
-# --------------------------------------------------------------------- écriture
 def sauvegarder(sim: Simulation, chemin: str | Path) -> None:
-    """Écrit la situation initiale de ``sim`` dans un CSV rechargeable (P3)."""
+    """
+    Écrit la situation initiale de la simulation dans un CSV que l'on peut recharger.
+
+    :param sim: la simulation
+    :param chemin: chemin du fichier
+    """
+    # pandas.DataFrame (tableau construit à partir d'une liste de dictionnaires) : https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.html
+    # pandas.DataFrame.to_csv (écrit le tableau dans un fichier CSV) : https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.to_csv.html
     lignes = []
     for a in sim.astres:
         lignes.append({
@@ -499,11 +615,17 @@ def sauvegarder(sim: Simulation, chemin: str | Path) -> None:
 
 
 def exporter_trajectoire(sim: Simulation, nom: str, chemin: str | Path) -> int:
-    """Exporte la trajectoire calculée d'un projectile, une ligne par pas (P3).
-
-    Returns:
-        Le nombre de lignes écrites.
     """
+    Exporte la trajectoire calculée d'un projectile, une ligne par pas.
+
+    :param sim: la simulation
+    :param nom: nom du projectile
+    :param chemin: chemin du fichier
+    :return: le nombre de lignes écrites
+    """
+    # pandas.DataFrame.insert (ajoute une colonne à une position donnée) : https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.insert.html
+    # numpy.arange (numéros de pas consécutifs) : https://numpy.org/doc/stable/reference/generated/numpy.arange.html
+    # numpy.linalg.norm avec axis=1 (|v| pour chaque ligne) : https://numpy.org/doc/stable/reference/generated/numpy.linalg.norm.html
     p = sim.projectile(nom)
     h = p.historique
     df = pd.DataFrame(h, columns=["x", "y", "z", "vx", "vy", "vz"])
