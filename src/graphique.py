@@ -1,561 +1,708 @@
-"""
-Interface graphique du simulateur (Levy). Seulement l'affichage : la logique se branche avec command=...
+"""Affichage : vue matplotlib 2D ou 3D (GraphiqueFrame), panneau Projectile et formulaire de lancement."""
 
-Documentation officielle :
-    customtkinter : https://customtkinter.tomschimansky.com/documentation/
-    matplotlib dans tkinter : https://matplotlib.org/stable/gallery/user_interfaces/embedding_in_tk_sgskip.html
-    matplotlib (Axes) : https://matplotlib.org/stable/api/axes_api.html
-    numpy : https://numpy.org/doc/stable/reference/
-    placement grid : https://tkdocs.com/tutorial/grid.html
-"""
+from __future__ import annotations
 
-import os
-import tkinter.filedialog as tk_fd
-import tkinter.messagebox as tk_msgbx
+# Annotations de type
+from typing import Any, Callable, Sequence
+
+# Widgets customtkinter
 import customtkinter as ctk
+# Calcul sur les tableaux de positions
 import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
+# Pont entre matplotlib et tkinter : zone de dessin et barre d'outils
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+# Vérifie qu'un texte est une couleur reconnue
+from matplotlib.colors import is_color_like
+# Figure créée sans pyplot, pour être placée dans la fenêtre
+from matplotlib.figure import Figure
+# Lignes vides servant d'entrées de légende
+from matplotlib.lines import Line2D
 
-from src.astre import Astre
-from src.chargeur_csv import couleur_aleatoire, sauvegarder
-from src.projectile import Projectile
-from src.simulation import Simulation
-
-FOND = "#0f1424"   # bleu nuit derrière les astres
+# Créé par le formulaire de lancement
+from astre import Projectile
 
 
-def texte(master, contenu: str, taille: int = 13, gras: bool = False) -> ctk.CTkLabel:
+# GraphiqueFrame : vue de la simulation
+
+# Couleurs du thème sombre de la vue : fond, grille, texte, impact
+FOND = "#0B0E1A"
+GRILLE = "#2A2F45"
+TEXTE = "#C8CCDA"
+COULEUR_COLLISION = "#FF4D4D"
+# Marge de cadrage : 15 % autour du système
+MARGE = 1.15
+
+
+class GraphiqueFrame(ctk.CTkFrame):
     """
-    Crée une étiquette de texte.
+    Vue graphique de la simulation.
 
-    CTkLabel : https://customtkinter.tomschimansky.com/documentation/widgets/label
-    CTkFont : https://customtkinter.tomschimansky.com/documentation/utility-classes/font
-
-    :param master:
-    :param contenu: Texte de l'étiquette
-    :param taille: Taille de l'étiquette
-    :param gras: Si le texte devrait être en gras, comme pour un titre
-    :return: L'étiquette générée
-    """
-    return ctk.CTkLabel(master, text=contenu, font=ctk.CTkFont(size=taille, weight="bold" if gras else "normal"))
-
-
-def bouton(master, contenu: str, commande=None, couleur=None) -> ctk.CTkButton:
-    """
-    Crée un bouton.
-
-    CTkButton : https://customtkinter.tomschimansky.com/documentation/widgets/button
-
-    :param master:
-    :param contenu: Texte inscrit sur le bouton
-    :param commande: Fonction appelée au clic (None = rien pour l'instant)
-    :param couleur: Couleur du bouton
-    :return: Le bouton généré
+    Les tracés matplotlib sont créés une fois dans configurer, puis rafraichir change seulement
+    leurs données avant de redessiner. La barre d'outils matplotlib donne le zoom et le déplacement.
+    Un clic sur une trajectoire appelle on_selection(nom). La simulation est toujours calculée
+    en 3D : le bouton Vue 3D ne change que la vue.
     """
 
-    return ctk.CTkButton(master, text=contenu, command=commande, width=100, fg_color=couleur)
-
-
-def ligne_de_widgets(widgets) -> None:
-    """
-    Place les widgets fournis côte à côte, de gauche à droite.
-
-    :param widgets: Les widgets à mettre en ligne
-    """
-    # grid(row, column) range un widget dans une case d'une grille : https://tkdocs.com/tutorial/grid.html
-    for colonne, widget in enumerate(widgets):
-        widget.grid(row=0, column=colonne, padx=4, pady=8)
-
-
-class BarreHaut(ctk.CTkFrame):
-    """
-    Barre du haut : Ouvrir, Enregistrer, Lancer, puis le fichier ouvert.
-
-    CTkFrame (cadre qui regroupe des widgets) : https://customtkinter.tomschimansky.com/documentation/widgets/frame
-    """
-
-    def __init__(self, master, ouvrir=None, enregistrer=None, lancer=None, **kwargs):
-        super().__init__(master, **kwargs)
-        self.info = texte(self, "Aucun fichier")
-        ligne_de_widgets([bouton(self, "Ouvrir un CSV…", ouvrir),
-                          bouton(self, "Enregistrer…", enregistrer),
-                          bouton(self, "Lancer un projectile…", lancer),
-                          self.info])
-
-    def afficher_fichier(self, nom: str, nb_astres: int, nb_projectiles: int):
-        # configure change une option d'un widget déjà créé, ici son texte.
-        self.info.configure(text=f"{nom} · {nb_astres} astres, {nb_projectiles} projectiles")
-
-
-class GestionnaireObjets(ctk.CTkScrollableFrame):
-    """
-    Panneau de gauche : un tableau défilant avec une ligne par astre ou projectile.
-
-    CTkScrollableFrame : https://customtkinter.tomschimansky.com/documentation/widgets/scrollableframe
-    """
-
-    COLONNES = ("Actif", "Nom", "Type", "Masse (MT)", "Distance (UA)", "Couleur")
-
-    def __init__(self, master):
-        super().__init__(master, width=480, label_text="Objets")
-        self.fenetre = master  # FenetreSimulateur, pour recalculer et redessiner quand une case change
-        self.afficher()
-
-    def afficher(self, astres=(), projectiles=()):
-        """
-        Efface le tableau puis le réécrit.
-
-        :param astres:
-        :param projectiles:
-        :return:
-        """
-
-        # winfo_children = widgets contenus, destroy = les supprimer
-        for widget in self.winfo_children():
-            widget.destroy()
-
-        for colonne, titre in enumerate(self.COLONNES):
-            texte(self, titre, gras=True).grid(row=0, column=colonne, padx=6, sticky="w")
-
-        for ligne, objet in enumerate(astres + projectiles, start=1):
-            est_astre = objet in astres
-
-            # CTkCheckBox (select = cocher) : https://customtkinter.tomschimansky.com/documentation/widgets/checkbox
-            case = ctk.CTkCheckBox(self, text="", width=30, command=self.CommandeCase(objet, self.fenetre))
-            if objet.actif:
-                case.select()
-            case.grid(row=ligne, column=0)
-
-            # np.linalg.norm : longueur du vecteur (x, y), donc distance au centre
-            # https://numpy.org/doc/stable/reference/generated/numpy.linalg.norm.html
-            distance = objet.distance if est_astre else np.linalg.norm(objet.pos0)
-            valeurs = (objet.nom, "astre" if est_astre else "projectile", f"{objet.masse:.3g}", f"{distance:.2f}")
-            for colonne, valeur in enumerate(valeurs, start=1):
-                texte(self, valeur).grid(row=ligne, column=colonne, padx=6, sticky="w")
-            # Pastille de couleur : une étiquette vide dont fg_color est la couleur de fond
-            ctk.CTkLabel(self, text="", width=30, height=16, fg_color=objet.couleur, corner_radius=4
-                         ).grid(row=ligne, column=5)
-
-    class CommandeCase:
-        """
-        Une classe-usine qui génère une fonction qui alterne l'état d'activité d'un Astre,
-        mais demande que le graphique soit recalculé aussi. Utilisable comme commande pour un widget CTk.
-
-        *"Toute opportunité d'utiliser une classe-usine est une bonne opportunité." - Moi, 2026*
-        """
-        def __init__(self, objet: Astre, fenetre):
-            self.objet: Astre = objet
-            self.fenetre = fenetre
-
-        def __call__(self):
-            self.objet.actif = not self.objet.actif
-            simulateur = self.fenetre.simulateur
-            simulateur.recalculer()  # un astre activé ou désactivé change l'attraction sur les projectiles
-            self.fenetre.vue.dessiner(*simulateur.astres_et_projectiles, self.fenetre.barre_controle.t)
-
-
-class VueGraphique(ctk.CTkFrame):
-    """
-    Panneau du centre : le graphique matplotlib dans la fenêtre, avec la barre zoom/déplacement.
-    """
-
-    def __init__(self, master):
-        super().__init__(master)
-
-        # Figure = la zone de dessin, add_subplot(111) = un seul graphique (Axes) dedans
-        # https://matplotlib.org/stable/api/figure_api.html
-        self.fig = plt.Figure(figsize=(6, 6), facecolor=FOND)
-        self.ax = self.fig.add_subplot(111)
-        # Marges fixes pour les titres des axes, réglées une seule fois (tight_layout à chaque image était lent)
-        # https://matplotlib.org/stable/api/_as_gen/matplotlib.figure.Figure.subplots_adjust.html
-        self.fig.subplots_adjust(left=0.1, right=0.97, top=0.94, bottom=0.08)
-
-        # FigureCanvasTkAgg met la figure dans tkinter, NavigationToolbar2Tk ajoute les boutons zoom/déplacement
-        # https://matplotlib.org/stable/api/backend_tk_api.html
-        self.canvas = FigureCanvasTkAgg(self.fig, master=self)
-        NavigationToolbar2Tk(self.canvas, self, pack_toolbar=False).pack(side="bottom", fill="x")
-
-        # pack empile les widgets ; fill="both" et expand=True : le graphique prend toute la place
+    def __init__(self, parent, on_selection: Callable[[str], None] | None = None, **kwargs) -> None:
+        # matplotlib dans tkinter (Figure, FigureCanvasTkAgg, NavigationToolbar2Tk) : https://matplotlib.org/stable/gallery/user_interfaces/embedding_in_tk_sgskip.html
+        # CTkFrame (cadre qui regroupe des widgets) : https://customtkinter.tomschimansky.com/documentation/widgets/frame
+        # CTkButton : https://customtkinter.tomschimansky.com/documentation/widgets/button
+        # Construit le cadre customtkinter
+        super().__init__(parent, **kwargs)
+        # App.on_selection, appelée par _sur_pick
+        self._on_selection = on_selection
+        # Figure de 7 × 6 pouces à 100 points par pouce, sur fond sombre
+        self.figure = Figure(figsize=(7, 6), dpi=100, facecolor=FOND)
+        # Zone tkinter dans laquelle matplotlib dessine la figure
+        self.canvas = FigureCanvasTkAgg(self.figure, master=self)
+        # Bande du bas : barre d'outils et Recentrer
+        barre = ctk.CTkFrame(self, fg_color="transparent")
+        # Placée en premier, en bas, pour que le dessin prenne le reste
+        barre.pack(side="bottom", fill="x")
+        # Barre d'outils matplotlib (maison, déplacer, zoom, enregistrer) ; pack_toolbar=False pour la placer nous-mêmes
+        self.toolbar = NavigationToolbar2Tk(self.canvas, barre, pack_toolbar=False)
+        # À gauche de la bande
+        self.toolbar.pack(side="left", fill="x")
+        # Recentrer, à droite de la bande, appelle directement recentrer
+        ctk.CTkButton(barre, text="Recentrer", width=90, command=self.recentrer).pack(side="right", padx=6, pady=4)
+        # La vue démarre en 2D
+        self.mode_3d = False
+        # Variable de la case Noms, cochée au départ
+        self.var_noms = ctk.BooleanVar(value=True)
+        # Le dessin occupe toute la place restante
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
+        # mpl_connect("pick_event") : appelle _sur_pick quand on clique sur un tracé « picker »
+        # https://matplotlib.org/stable/users/explain/figure/event_handling.html#object-picking
+        self.canvas.mpl_connect("pick_event", self._sur_pick)
+        # Simulation affichée, connue après configurer
+        self._sim = None
+        # Nom du projectile mis en évidence
+        self._selection: str | None = None
+        # Axes créés par configurer
+        self.ax = None
 
-        self.dessiner()
-
-    def dessiner(self, astres=(), projectiles=(), t: float = 0.0):
+    # création
+    def configurer(self, sim) -> None:
         """
-        Dessine au temps t les orbites et les objets actifs avec leur nom.
+        Crée les axes et tous les tracés (au chargement ou quand la liste des objets change).
 
-        :param astres: Les AstreFixe à afficher
-        :param projectiles: Les Projectiles à afficher
-        :param t: Le moment auquel on souhaite illustrer le tout.
+        :param sim: la simulation à afficher
         """
+        # Figure.add_subplot (axes 2D, ou 3D avec projection="3d") : https://matplotlib.org/stable/api/_as_gen/matplotlib.figure.Figure.add_subplot.html
+        # Axes 3D (mplot3d) : https://matplotlib.org/stable/api/toolkits/mplot3d.html
+        # Garde la simulation pour recentrer, maj_noms et basculer_vue, appelées plus tard sans argument
+        self._sim = sim
+        # Supprime les anciens axes et tout ce qui était dessiné dessus
+        self.figure.clear()
+        if self.mode_3d:
+            # Axes 3D sur toute la figure (111 : une ligne, une colonne, première case)
+            self.ax = self.figure.add_subplot(111, projection="3d", facecolor=FOND)
+            # Les trois axes d'une vue 3D ont chacun un fond (pane), une ligne et une grille
+            for axe in (self.ax.xaxis, self.ax.yaxis, self.ax.zaxis):
+                # Fond blanc à 3 % d'opacité : on devine la boîte sans cacher le fond sombre
+                axe.set_pane_color((1, 1, 1, 0.03))
+                # Ligne de l'axe de la même couleur que la grille
+                axe.line.set_color(GRILLE)
+                # Grille fine et discrète (_axinfo est le seul moyen de la régler en 3D)
+                axe._axinfo["grid"].update(color=GRILLE, linewidth=0.5)
+            # Seul l'axe z a besoin d'un libellé propre à la 3D ; x et y sont nommés plus bas
+            self.ax.set_zlabel("z (UA)", color=TEXTE)
+            # La boîte 3D occupe toute la figure, sans marge
+            self.figure.subplots_adjust(left=0.0, right=1.0, top=1.0, bottom=0.0)
+            # Données vides à trois listes : un tracé 3D attend x, y et z
+            vide = ([], [], [])
+        else:
+            # Axes.set_aspect("equal") : une UA a la même longueur en x et en y
+            # https://matplotlib.org/stable/api/_as_gen/matplotlib.axes.Axes.set_aspect.html
+            # Axes 2D sur toute la figure
+            self.ax = self.figure.add_subplot(111, facecolor=FOND)
+            # Même échelle en x et en y : un cercle reste un cercle ; la boîte s'adapte à la fenêtre
+            self.ax.set_aspect("equal", adjustable="box")
+            # Grille fine dans la couleur discrète du thème
+            self.ax.grid(color=GRILLE, linewidth=0.5)
+            # Les quatre bords du cadre prennent aussi la couleur de la grille
+            for cote in self.ax.spines.values():
+                cote.set_color(GRILLE)
+            # Marges autour des axes, en fraction de la figure, pour laisser la place aux graduations
+            self.figure.subplots_adjust(left=0.08, right=0.98, top=0.95, bottom=0.07)
+            # Données vides à deux listes : un tracé 2D attend x et y
+            vide = ([], [])
+        # Libellés et graduations, communs aux deux vues
+        self.ax.set_xlabel("x (UA)", color=TEXTE)
+        self.ax.set_ylabel("y (UA)", color=TEXTE)
+        self.ax.tick_params(colors=TEXTE, labelsize=8)
 
-        ax = self.ax
-        ax.clear()
+        # Axes.plot (crée une ligne ou des marqueurs) : https://matplotlib.org/stable/api/_as_gen/matplotlib.axes.Axes.plot.html
+        # picker=True : la ligne réagit au clic (pick_event)
+        # Un dictionnaire par sorte de tracé, indexé par le nom de l'objet, pour les retrouver dans rafraichir
+        self._orbites, self._marqueurs, self._noms = {}, {}, {}
+        for a in sim.astres:
+            # Un astre au centre (distance 0) n'a pas d'orbite à dessiner
+            if a.distance > 0:
+                # plot renvoie une liste d'une ligne ; la virgule dans (x,) la déballe
+                (self._orbites[a.nom],) = self.ax.plot(*vide, color=a.couleur, lw=0.7, alpha=0.35)
+                # L'orbite d'un astre sans parent ne bouge pas : on la remplit une fois ici
+                self._poser(self._orbites[a.nom], a.orbite(sim.temps()))
+            # Marqueur rond ("o") de la couleur et de la taille lues dans le CSV ; zorder 5 le place devant les orbites
+            (self._marqueurs[a.nom],) = self.ax.plot(*vide, "o", color=a.couleur, markersize=a.taille,
+                                                     markeredgecolor=a.couleur, zorder=5)
+            # Nom de l'astre, placé à sa position par rafraichir
+            self._noms[a.nom] = self._texte(a.nom, TEXTE)
+        self._trainees, self._tetes = {}, {}
+        for p in sim.projectiles:
+            # Traînée : ligne continue ("-") ; cliquable à 6 pixels près
+            (self._trainees[p.nom],) = self.ax.plot(*vide, "-", color=p.couleur, lw=1.2, picker=True, pickradius=6)
+            # Tête : un rond un peu plus gros que la taille du projectile, devant les astres (zorder 6)
+            (self._tetes[p.nom],) = self.ax.plot(*vide, "o", color=p.couleur, markersize=p.taille + 2,
+                                                 picker=True, pickradius=8, zorder=6)
+            # Le nom d'un projectile est écrit dans sa couleur
+            self._noms[p.nom] = self._texte(p.nom, p.couleur)
+            # On colle le nom sur les deux lignes : _sur_pick le relit sur la ligne cliquée
+            self._trainees[p.nom].nom_projectile = self._tetes[p.nom].nom_projectile = p.nom
 
-        actifs = [objet for objet in list(astres) + list(projectiles) if objet.actif]
+        # Line2D (une entrée de légende par objet) : https://matplotlib.org/stable/api/_as_gen/matplotlib.lines.Line2D.html
+        # Axes.legend : https://matplotlib.org/stable/api/_as_gen/matplotlib.axes.Axes.legend.html
+        # Lignes vides qui ne servent qu'à la légende : un rond de la couleur de chaque objet, sans trait (ls="")
+        poignees = [Line2D([], [], marker="o", ls="", color=o.couleur, markersize=6, label=o.nom) for o in sim.objets()]
+        # Légende en haut à droite, fond semi-transparent ; deux colonnes à partir de 12 objets pour rester courte
+        legende = self.ax.legend(handles=poignees, loc="upper right", fontsize=7, framealpha=0.3,
+                                 facecolor=FOND, edgecolor=GRILLE, labelcolor=TEXTE, ncols=1 if len(poignees) < 12 else 2)
+        # Au-dessus de tous les tracés (les têtes de projectiles sont à 6)
+        legende.set_zorder(20)
+        # Figure.text (texte placé sur la figure) : https://matplotlib.org/stable/api/_as_gen/matplotlib.figure.Figure.text.html
+        # Texte du temps en haut à gauche ; coordonnées en fraction de la figure, donc fixe même en 3D
+        self._label_temps = self.figure.text(0.01, 0.985, "", color=TEXTE, fontsize=9, va="top")
+        # Cadre la vue sur le nouveau système
+        self.recentrer()
+        # Remplit les tracés vides avec les positions du pas courant
+        self.rafraichir(sim)
 
-        # Vue carrée qui contient l'objet le plus loin (+10 %)
-        limite = 1.1 * max([np.linalg.norm(objet.position(t)) for objet in actifs] + [1])
+    def _texte(self, texte: str, couleur: str):
+        """
+        Crée le nom affiché à côté d'un objet.
 
-        # Axes.set : https://matplotlib.org/stable/api/_as_gen/matplotlib.axes.Axes.set.html
-        ax.set(xlim=(-limite, limite), ylim=(-limite, limite), aspect="equal", facecolor=FOND,
-               title=f"t = {t:.1f} jours", xlabel="x (UA)", ylabel="y (UA)")
+        :param texte: le nom
+        :param couleur: couleur du texte
+        :return: l'objet texte matplotlib
+        """
+        # Axes.text : https://matplotlib.org/stable/api/_as_gen/matplotlib.axes.Axes.text.html
+        # Position provisoire ; un texte 3D demande trois coordonnées
+        origine = (0, 0, 0) if self.mode_3d else (0, 0)
+        # L'espace devant le nom l'écarte du marqueur ; clip_on cache le nom s'il sort des axes après un zoom
+        return self.ax.text(*origine, " " + texte, color=couleur, fontsize=7, clip_on=True)
 
-        # Texte en gris clair, sinon il est noir sur le fond bleu nuit
-        # tick_params : https://matplotlib.org/stable/api/_as_gen/matplotlib.axes.Axes.tick_params.html
-        ax.tick_params(colors="lightgray")
-        for etiquette in (ax.title, ax.xaxis.label, ax.yaxis.label):
-            etiquette.set_color("lightgray")
+    def _poser(self, artiste, points: np.ndarray) -> None:
+        """
+        Met à jour les données d'un tracé. En 2D on garde x et y (vue de dessus), en 3D x, y et z.
 
-        # Trajectoire complète des projectiles déjà calculés
-        # historique[:, 0] = tous les x, historique[:, 1] = tous les y : https://numpy.org/doc/stable/user/basics.indexing.html
-        # plot relie les points par une ligne : https://matplotlib.org/stable/api/_as_gen/matplotlib.axes.Axes.plot.html
-        for projectile in projectiles:
-            if projectile.actif and len(projectile.historique) > 1:
-                ax.plot(projectile.historique[:, 0], projectile.historique[:, 1], color=projectile.couleur,
-                        linewidth=0.8, alpha=0.7)
+        :param artiste: la ligne matplotlib
+        :param points: les points, forme (n, 3)
+        """
+        # Line2D.set_data : https://matplotlib.org/stable/api/_as_gen/matplotlib.lines.Line2D.html#matplotlib.lines.Line2D.set_data
+        # Line3D.set_data_3d : https://matplotlib.org/stable/api/_as_gen/mpl_toolkits.mplot3d.art3d.Line3D.html
+        if self.mode_3d:
+            # Colonnes 0, 1 et 2 du tableau : toutes les coordonnées x, puis y, puis z
+            artiste.set_data_3d(points[:, 0], points[:, 1], points[:, 2])
+        else:
+            # Vue de dessus : on laisse tomber z
+            artiste.set_data(points[:, 0], points[:, 1])
 
-        for objet in actifs:
-            x, y = objet.position(t)
-            if objet in astres and objet.distance > 0:
-                # Circle + add_patch : cercle de l'orbite autour du Soleil ou du parent
-                # https://matplotlib.org/stable/api/_as_gen/matplotlib.patches.Circle.html
-                centre = objet.parent.position(t) if objet.parent else (0, 0)
-                ax.add_patch(plt.Circle(centre, objet.distance, fill=False, color=objet.couleur, alpha=0.4))
-            # np.sqrt : racine carrée, pour que le Soleil (taille 109) ne cache pas tout
-            taille = max(8, 20 * np.sqrt(objet.taille)) if objet in astres else 25
+    def _poser_texte(self, texte, point: np.ndarray, visible: bool) -> None:
+        """
+        Place un nom à côté de son objet, ou le cache.
 
-            # scatter dessine un point, annotate écrit un texte à côté
-            ax.scatter(x, y, taille, objet.couleur, zorder=3)
-            ax.annotate(objet.nom, (x, y), xytext=(4, 2), textcoords="offset points", color="white", fontsize=7)
-        self.canvas.draw_idle()  # redessine la figure dans la fenêtre dès que possible
+        :param texte: l'objet texte matplotlib
+        :param point: position de l'objet, forme (3,)
+        :param visible: False pour cacher le nom
+        """
+        # Le nom n'apparaît que si l'objet est visible et que la case Noms est cochée
+        texte.set_visible(visible and self.var_noms.get())
+        # Objet caché : point peut valoir None, on ne déplace donc rien
+        if visible:
+            if self.mode_3d:
+                texte.set_position_3d(tuple(point))
+            else:
+                # Seulement x et y en vue de dessus
+                texte.set_position(tuple(point[:2]))
+
+    # mise à jour
+    def rafraichir(self, sim) -> None:
+        """
+        Met à jour astres, orbites et trajectoires au pas courant.
+
+        :param sim: la simulation
+        """
+        # FigureCanvasBase.draw_idle (redessine dès que tkinter est libre) : https://matplotlib.org/stable/api/backend_bases_api.html#matplotlib.backend_bases.FigureCanvasBase.draw_idle
+        # Rien à mettre à jour tant que configurer n'a pas créé les axes
+        if self.ax is None:
+            return
+        # Temps (jours) et numéro du pas affichés
+        t, pas = sim.temps(), sim.pas
+        for a in sim.astres:
+            # Astre décoché : marqueur pâle
+            alpha = 1.0 if a.actif else 0.25
+            # Position donnée par la formule d'orbite au temps t
+            pos = a.position(t)
+            if a.nom in self._orbites:
+                # Une lune tourne autour d'un parent qui bouge : son orbite est redessinée à chaque pas
+                if a.parent is not None:
+                    self._poser(self._orbites[a.nom], a.orbite(t))
+                # Orbite d'un astre décoché presque effacée
+                self._orbites[a.nom].set_alpha(0.35 if a.actif else 0.1)
+            m = self._marqueurs[a.nom]
+            # pos a la forme (3,) ; pos[None, :] en fait un tableau (1, 3) d'un seul point, comme attend _poser
+            self._poser(m, pos[None, :])
+            m.set_alpha(alpha)
+            # Astre décoché : rond creux
+            m.set_markerfacecolor(a.couleur if a.actif else "none")
+            # Le nom d'un astre est toujours placé (il reste visible même décoché)
+            self._poser_texte(self._noms[a.nom], pos, True)
+
+        for p in sim.projectiles:
+            trainee, tete = self._trainees[p.nom], self._tetes[p.nom]
+            # Positions de l'apparition jusqu'au pas affiché ; vide si le projectile n'est pas encore apparu
+            traj = p.trajectoire(pas)
+            # On cache un projectile décoché ou pas encore apparu
+            visible = p.actif and len(traj) > 0
+            trainee.set_visible(visible)
+            tete.set_visible(visible)
+            # Le nom suit la tête, c'est-à-dire le dernier point de la trajectoire
+            self._poser_texte(self._noms[p.nom], traj[-1] if visible else None, visible)
+            # Inutile de mettre à jour les données d'un tracé caché
+            if not visible:
+                continue
+            # Toute la trajectoire pour la traînée, le dernier point seulement pour la tête
+            self._poser(trainee, traj)
+            self._poser(tete, traj[-1:])
+            # État au pas affiché, pas au dernier pas calculé : utile après avoir reculé
+            etat = p.etat_au_pas(pas)
+            # Vrai pour le projectile choisi dans le panneau ou par un clic
+            choisi = p.nom == self._selection
+            # Traînée deux fois plus épaisse pour le projectile choisi
+            trainee.set_linewidth(2.4 if choisi else 1.2)
+            if etat == "collision":
+                # Croix rouge à l'endroit de l'impact
+                tete.set_marker("X")
+                tete.set_color(COULEUR_COLLISION)
+            elif etat == "expire":
+                # Rond creux : le projectile a atteint sa durée de vie
+                tete.set_marker("o")
+                tete.set_color(p.couleur)
+                tete.set_markerfacecolor("none")
+            else:
+                # En vol : rond plein. On remet marqueur et couleur, car on a pu reculer après une collision
+                tete.set_marker("o")
+                tete.set_color(p.couleur)
+                tete.set_markerfacecolor(p.couleur)
+            # Contour doré pour le projectile choisi, sinon contour de la couleur de la tête
+            tete.set_markeredgecolor("#FFD700" if choisi else tete.get_color())
+
+        # Texte en haut à gauche de la vue : temps en jours et numéro du pas
+        self._label_temps.set_text(f"t = {t:.1f} j  ·  pas {pas}")
+        # Redessine une seule fois quand tkinter est libre, même si rafraichir est appelée plusieurs fois de suite
+        self.canvas.draw_idle()
+
+    def recentrer(self) -> None:
+        """Cadre la vue sur tout le système : orbites (aphélie pour une ellipse) et départs des projectiles."""
+        # Axes.set_xlim : https://matplotlib.org/stable/api/_as_gen/matplotlib.axes.Axes.set_xlim.html
+        # Axes3D.set_box_aspect (proportions de la boîte 3D) : https://matplotlib.org/stable/api/_as_gen/mpl_toolkits.mplot3d.axes3d.Axes3D.set_box_aspect.html
+        # Axes3D.view_init (angle de vue de départ) : https://matplotlib.org/stable/api/_as_gen/mpl_toolkits.mplot3d.axes3d.Axes3D.view_init.html
+        # Le bouton Recentrer peut être cliqué avant le premier chargement
+        if self._sim is None or self.ax is None:
+            return
+        # Distance la plus éloignée de chaque astre : a(1 + e) est l'aphélie d'une ellipse (e = 0 pour un cercle) ;
+        # une lune s'éloigne en plus de la distance de son parent
+        rayons = [a.distance * (1 + getattr(a, "excentricite", 0.0)) + (a.parent.distance if a.parent else 0)
+                  for a in self._sim.astres]
+        # Les points de départ des projectiles doivent aussi être dans le cadre
+        rayons += [p.distance_initiale() for p in self._sim.projectiles]
+        # Plus grand rayon plus 15 % de marge ; 1 UA seulement si tous les rayons sont nuls
+        lim = (max(rayons, default=0.0) or 1.0) * MARGE
+        # Vue carrée centrée sur l'origine
+        self.ax.set_xlim(-lim, lim)
+        self.ax.set_ylim(-lim, lim)
+        if self.mode_3d:
+            # z deux fois moins haut, à la même échelle que x et y
+            self.ax.set_zlim(-lim / 2, lim / 2)
+            # Boîte deux fois moins haute que large : avec les limites ci-dessus, une UA a la même longueur sur les trois axes
+            self.ax.set_box_aspect((1, 1, 0.5))
+            # Vue plongeante de 25° au-dessus du plan, tournée de -60° autour de z
+            self.ax.view_init(elev=25, azim=-60)
+        # Le bouton « Maison » de la barre d'outils revient à ce cadrage
+        self.toolbar.update()
+        self.canvas.draw_idle()
+
+    def maj_noms(self) -> None:
+        """Affiche ou cache les noms selon la case Noms."""
+        # Rien à faire avant le premier chargement
+        if self._sim is not None:
+            # rafraichir relit la case Noms pour chaque nom
+            self.rafraichir(self._sim)
+
+    def basculer_vue(self) -> None:
+        """Passe de la vue 2D à la vue 3D, ou l'inverse, et redessine tout."""
+        # Passe de 2D à 3D ou l'inverse
+        self.mode_3d = not self.mode_3d
+        # Recrée les axes et tous les tracés dans le nouveau mode
+        if self._sim is not None:
+            self.configurer(self._sim)
+
+    def selectionner(self, nom: str | None) -> None:
+        """
+        Met en évidence la trajectoire d'un projectile.
+
+        :param nom: nom du projectile, ou None
+        """
+        # Lu par rafraichir pour épaissir la trajectoire
+        self._selection = nom
+        # Redessine avec la nouvelle sélection
+        if self._sim is not None:
+            self.rafraichir(self._sim)
+
+    def _sur_pick(self, evenement) -> None:
+        """
+        Clic sur une trajectoire ou une tête de projectile.
+
+        :param evenement: l'événement PickEvent de matplotlib
+        """
+        # evenement.artist est la ligne cliquée ; on relit le nom collé dessus dans configurer
+        nom = getattr(evenement.artist, "nom_projectile", None)
+        # Transmet le choix à App
+        if nom and self._on_selection is not None:
+            self._on_selection(nom)
 
 
-class DetailsProjectile(ctk.CTkFrame):
+# PanneauProjectile
+
+# Fond du panneau, assorti à customtkinter
+FOND_PANNEAU = "#1D1E26"
+# Texte de la liste quand aucun projectile n'existe
+AUCUN = "(aucun)"
+
+
+def _vecteur(v: np.ndarray | None, fmt: str = ".4f") -> str:
     """
-    Panneau de droite : choix d'un projectile, ses informations et le bouton d'export.
+    Écrit un vecteur sous la forme (x, y, z).
+
+    :param v: le vecteur, ou None
+    :param fmt: format de chaque nombre
+    :return: le texte
+    """
+    # Chaque composante au format fmt, séparées par des virgules ; tiret s'il n'y a pas de valeur
+    return "—" if v is None else "(" + ", ".join(format(x, fmt) for x in v) + ")"
+
+
+class PanneauProjectile(ctk.CTkFrame):
+    """
+    Panneau de droite : informations sur le projectile choisi et graphique v(t).
+
+    Choisir un nom dans la liste appelle on_selection(nom) ; le bouton d'export appelle on_exporter().
     """
 
-    INFOS = ("État", "Cible", "Position (UA)", "Vitesse (UA/j)", "Masse (MT)")
+    # Clé du dictionnaire d'informations et titre affiché, dans l'ordre des lignes
+    LIGNES = [("etat", "État"), ("cible", "Cible"), ("age", "Âge"), ("position", "Position (UA)"),
+              ("vitesse", "Vitesse (UA/j)"), ("v", "|v|"), ("a", "|a|"), ("masse", "Masse")]
 
-    def __init__(self, master, exporter=None):
-        super().__init__(master)
-
-        texte(self, "Projectile", 18, True).grid(row=0, column=0, columnspan=2, padx=12, pady=8, sticky="w")
-
+    def __init__(
+        self,
+        parent,
+        on_selection: Callable[[str], None],
+        on_exporter: Callable[[], None] | None = None,
+        **kwargs,
+    ) -> None:
         # CTkComboBox (liste déroulante) : https://customtkinter.tomschimansky.com/documentation/widgets/combobox
-        self.choix = ctk.CTkComboBox(self, values=["Aucun projectile"], state="readonly")
-        self.choix.grid(row=1, column=0, columnspan=2, padx=12, sticky="ew")
-        self.valeurs = {}  # libellé -> étiquette où écrire la valeur
-        for ligne, nom in enumerate(self.INFOS, start=2):
-            texte(self, nom).grid(row=ligne, column=0, padx=12, pady=3, sticky="w")
-            self.valeurs[nom] = texte(self, "—")
-            self.valeurs[nom].grid(row=ligne, column=1, padx=12, sticky="w")
+        # CTkLabel : https://customtkinter.tomschimansky.com/documentation/widgets/label
+        # Axes.axvline (ligne verticale du temps courant) : https://matplotlib.org/stable/api/_as_gen/matplotlib.axes.Axes.axvline.html
+        # Construit le cadre
+        super().__init__(parent, **kwargs)
+        # App.on_selection, appelée par _choisir
+        self._on_selection = on_selection
+        # Titre du panneau
+        ctk.CTkLabel(self, text="Projectile", font=ctk.CTkFont(size=15, weight="bold")).pack(anchor="w", padx=10, pady=(8, 4))
+        # Liste déroulante en lecture seule ; command est appelée à chaque choix
+        self.choix = ctk.CTkComboBox(self, values=[AUCUN], state="readonly", command=self._choisir)
+        # Valeur affichée au départ
+        self.choix.set(AUCUN)
+        # Toute la largeur du panneau
+        self.choix.pack(fill="x", padx=10)
 
-        bouton(self, "Exporter la trajectoire…", exporter
-               ).grid(row=len(self.INFOS) + 2, column=0, columnspan=2, padx=12, pady=12)
+        # Cadre des informations, en grille titre / valeur
+        grille = ctk.CTkFrame(self, fg_color="transparent")
+        # Sous la liste
+        grille.pack(fill="x", padx=10, pady=8)
+        # Étiquette de chaque valeur, par clé, pour la changer dans afficher_infos
+        self._valeurs: dict[str, ctk.CTkLabel] = {}
+        # Une ligne de grille par information : titre gris en colonne 0, valeur en colonne 1
+        for i, (cle, titre) in enumerate(self.LIGNES):
+            ctk.CTkLabel(grille, text=titre, text_color="gray65", anchor="w").grid(row=i, column=0, sticky="w")
+            self._valeurs[cle] = ctk.CTkLabel(grille, text="—", anchor="w", justify="left")
+            self._valeurs[cle].grid(row=i, column=1, sticky="w", padx=(8, 0))
 
-    def afficher(self, noms=(), infos=None):
-        # Remplit la liste des projectiles et les valeurs (« — » si une valeur manque).
-        noms = list(noms) or ["Aucun projectile"]
-        self.choix.configure(values=noms)
-        self.choix.set(noms[0])  # set choisit l'élément affiché
-        for nom, etiquette in self.valeurs.items():
-            etiquette.configure(text=str((infos or {}).get(nom, "—")))
+        # Petite figure du graphique v(t)
+        self.figure = Figure(figsize=(3.2, 2.4), dpi=100, facecolor=FOND_PANNEAU)
+        # Un seul axe 2D
+        self.ax = self.figure.add_subplot(111, facecolor=FOND_PANNEAU)
+        # Titre et libellés des axes
+        self.ax.set_title("Vitesse v(t)", color=TEXTE, fontsize=9)
+        self.ax.set_xlabel("t (j)", color=TEXTE, fontsize=8)
+        self.ax.set_ylabel("|v| (UA/j)", color=TEXTE, fontsize=8)
+        # Graduations claires et petites
+        self.ax.tick_params(colors=TEXTE, labelsize=7)
+        # Cadre discret
+        for cote in self.ax.spines.values():
+            cote.set_color("#3A3D4D")
+        # Marges pour que les libellés ne soient pas coupés
+        self.figure.subplots_adjust(left=0.24, right=0.96, top=0.88, bottom=0.2)
+        # Courbe |v|(t), vide au départ et remplie par maj_graphique
+        (self._courbe,) = self.ax.plot([], [], color="#4FC3F7", lw=1.2)
+        # Ligne verticale dorée au temps courant
+        self._curseur = self.ax.axvline(0, color="#FFD700", lw=0.8, alpha=0.8)
+        # Point doré sur la courbe au temps courant
+        (self._point,) = self.ax.plot([], [], "o", color="#FFD700", markersize=4)
+        # Zone tkinter du graphique
+        self.canvas = FigureCanvasTkAgg(self.figure, master=self)
+        # Prend la hauteur restante du panneau
+        self.canvas.get_tk_widget().pack(fill="both", expand=True, padx=6, pady=(0, 6))
 
+        # Bouton Exporter seulement si App fournit la méthode
+        if on_exporter is not None:
+            ctk.CTkButton(self, text="Exporter la trajectoire (CSV)", command=on_exporter).pack(fill="x", padx=10, pady=(0, 10))
+        # Nombre de points déjà tracés ; -1 force le premier tracé
+        self._nb_points = -1
 
-class BarreControle(ctk.CTkFrame):
-    """
-    Barre du bas : réinitialiser, reculer, jouer, arrêter, avancer, le pas dt et le temps actuel.
-    """
+    def _choisir(self, nom: str) -> None:
+        """
+        Choix d'un nom dans la liste déroulante.
 
-    def __init__(self, master):
-        super().__init__(master)
-        self.master: FenetreSimulateur
+        :param nom: nom choisi
+        """
+        # Choisir « (aucun) » ne fait rien
+        if nom != AUCUN:
+            self._on_selection(nom)
 
-        # CTkEntry (case où l'on écrit) : https://customtkinter.tomschimansky.com/documentation/widgets/entry
-        self.dt = ctk.CTkEntry(self, width=60)
-        self.dt.insert(0, "0.5")  # texte de départ
+    def maj_liste(self, noms: Sequence[str], selection: str | None) -> None:
+        """
+        Met à jour la liste déroulante des projectiles.
 
-        # Défilement du temps
-        self.defil = False
+        :param noms: noms des projectiles
+        :param selection: nom à afficher comme choisi
+        """
+        # Nouvelle liste, ou « (aucun) » si elle est vide
+        self.choix.configure(values=list(noms) or [AUCUN])
+        # Affiche la sélection si elle existe encore
+        self.choix.set(selection if selection in noms else AUCUN)
+        # Force le recadrage du graphique sur le nouveau projectile
+        self._nb_points = -1
 
-        # Variable de temps
-        self.__t: int = 0
+    def afficher_infos(self, infos: dict[str, Any] | None) -> None:
+        """
+        Affiche les informations renvoyées par Simulation.infos_projectile, ou les efface.
 
-        # Boutons rangés par nom pour brancher la logique plus tard, ex. barre.boutons["jouer"].configure(command=...)
-        self.boutons = {
-            "reinitialiser": bouton(self, "Réinitialiser", commande=self.__commande_reinitialiser),
-            "reculer": bouton(self, "◀ Reculer", commande=self.__commande_reculer),
-            "jouer": bouton(self, "▶ Jouer", couleur="#2e8b57", commande=self.__commande_lecture),
-            "arreter": bouton(self, "■ Arrêter", couleur="#c0392b", commande=self.__commande_arreter),
-            "avancer": bouton(self, "Avancer ▶", commande=self.__commande_avancer)
+        :param infos: le dictionnaire d'informations, ou None
+        """
+        # None devient un dictionnaire vide : tous les get donnent un tiret
+        infos = infos or {}
+        # Texte de chaque ligne avec son unité ; .3e : notation scientifique
+        textes = {
+            "etat": infos.get("etat", "—"),
+            "cible": infos.get("cible") or "—",
+            "age": "—" if infos.get("age") is None else f"{infos['age']:.1f} j",
+            "position": _vecteur(infos.get("position"), ".3f"),
+            "vitesse": _vecteur(infos.get("vitesse"), ".4f"),
+            "v": "—" if infos.get("v") is None else f"{infos['v']:.5f} UA/j",
+            "a": "—" if infos.get("a") is None else f"{infos['a']:.3e} UA/j²",
+            "masse": "—" if infos.get("masse") is None else f"{infos['masse']:.3g} M☉",
         }
-        self.temps = texte(self, "", gras=True)
-        ligne_de_widgets(list(self.boutons.values()) + [texte(self, "dt (jours)"), self.dt, self.temps])
-        self.afficher_temps(0)
+        # Écrit chaque texte dans son étiquette
+        for cle, texte in textes.items():
+            self._valeurs[cle].configure(text=texte)
+        # Couleur de l'état : vert en vol, rouge en collision, orange expiré
+        couleurs = {"actif": "#5BD67A", "collision": "#FF6B6B", "expire": "#F4B860"}
+        # Couleur par défaut pour « en attente » ou un tiret
+        self._valeurs["etat"].configure(text_color=couleurs.get(textes["etat"], TEXTE))
 
-    def afficher_temps(self, t: float):
-        self.temps.configure(text=f"t = {t:.1f} jours")
+    def maj_graphique(self, t: np.ndarray, v: np.ndarray, t_courant: float) -> None:
+        """
+        Trace |v|(t) sur tout l'historique calculé, avec un repère au temps courant.
 
-    @property
-    def t(self):
-        return self.__t
-
-    @t.setter
-    def t(self, value):
-        self.__t = max(0, min(value, int(self.master.simulateur.temps_max())))  # Garder t entre 0 et temps_max
-        self.afficher_temps(self.__t)
-        self.master.vue.dessiner(*self.master.simulateur.astres_et_projectiles, self.t)
-
-    # Commandes des boutons
-    def __commande_reinitialiser(self):
-        """Réinitialise le temps et force le graphique à se recalculer."""
-        self.master.simulateur.recalculer()
-        self.master.afficher(avec_cache=True)
-        self.__commande_arreter()
-
-    def __commande_arreter(self):
-        """Arrête le défilement du temps et revient à t=0."""
-        self.t = 0
-        self.__commande_pause()
-
-    def __commande_lecture(self):
-        """Fait défiler le temps."""
-        if not self.defil and self.t < self.master.simulateur.temps_max():
-            self.defil = True
-            self.mise_a_jour_lecture()
-            self.boutons["jouer"].configure(text="⏸ Pause", command=self.__commande_pause)
+        :param t: temps (jours)
+        :param v: norme de la vitesse (UA/j)
+        :param t_courant: temps courant (jours)
+        """
+        # Line2D.set_data (nouvelles données de la courbe) : https://matplotlib.org/stable/api/_as_gen/matplotlib.lines.Line2D.html#matplotlib.lines.Line2D.set_data
+        # numpy.searchsorted (indice du temps courant dans les temps triés) : https://numpy.org/doc/stable/reference/generated/numpy.searchsorted.html
+        # On ne recadre les axes que si de nouveaux points existent
+        if len(t) != self._nb_points:
+            # Nouvelle courbe complète
+            self._courbe.set_data(t, v)
+            # Recadrage seulement s'il y a des points
+            if len(t):
+                # De la première à la dernière date ; 1e-9 évite deux bornes égales avec un seul point
+                self.ax.set_xlim(t[0], max(t[-1], t[0] + 1e-9))
+                # 5 % de marge en hauteur ; si la vitesse est constante, 5 % de sa valeur
+                marge = 0.05 * (v.max() - v.min()) or 0.05 * max(v.max(), 1e-6)
+                self.ax.set_ylim(v.min() - marge, v.max() + marge)
+            # Mémorisé pour le prochain appel
+            self._nb_points = len(t)
+        # Déplace la ligne verticale au temps courant
+        self._curseur.set_xdata([t_courant, t_courant])
+        # Place le point sur la courbe
+        if len(t):
+            # Indice du dernier temps ≤ t_courant, borné à la fin de la courbe
+            i = min(int(np.searchsorted(t, t_courant, side="right")) - 1, len(t) - 1)
+            # max(i, 0) évite l'indice -1 avant le premier point
+            self._point.set_data([t[max(i, 0)]], [v[max(i, 0)]])
         else:
-            self.__commande_pause()
+            # Pas de courbe : pas de point
+            self._point.set_data([], [])
+        # Redessine quand tkinter est libre
+        self.canvas.draw_idle()
 
-    def __commande_pause(self):
-        """Met sur pause le défilement du temps."""
-        self.defil = False
-        self.boutons["jouer"].configure(text="▶ Jouer", command=self.__commande_lecture)
-
-    def __commande_avancer(self):
-        """Avance de dt."""
-        self.t += float(self.dt.get())
-
-    def __commande_reculer(self):
-        """Recule de dt."""
-        self.t -= float(self.dt.get())
-
-    def mise_a_jour_lecture(self):
-        """Met à jour le temps à chaque 0.1 seconde"""
-        if self.defil and self.t < self.master.simulateur.temps_max():
-            self.after(100, self.mise_a_jour_lecture)  # programmé avant de dessiner : l'attente et le dessin se chevauchent
-            self.t += float(self.dt.get())
-        else:
-            self.__commande_pause()
-
+# FormulaireProjectile
 
 class FormulaireProjectile(ctk.CTkToplevel):
     """
-    Fenêtre « Lancer un projectile » : on saisit la position et la vitesse, le projectile part au temps actuel.
-    La couleur est choisie automatiquement.
+    Fenêtre Lancer un projectile.
 
-    CTkToplevel (fenêtre secondaire) : https://customtkinter.tomschimansky.com/documentation/windows/toplevel
+    Lancer valide les champs puis appelle on_lancer(projectile), qui renvoie un message
+    d'erreur ou None ; la fenêtre se ferme en cas de succès.
     """
 
-    # (clé, libellé, valeur proposée) ; repère : vitesse circulaire à 1 UA ≈ 0,0172 UA/j
-    CHAMPS = (("nom", "Nom", "Projectile"), ("x0", "x (UA)", "1.5"), ("y0", "y (UA)", "0"),
-              ("vx0", "vx (UA/j)", "0"), ("vy0", "vy (UA/j)", "0.014"), ("masse", "Masse (MT)", "0.001"),
-              ("rayon", "Rayon (UA)", "0.000001"), ("duree_vie", "Durée de vie (jours)", "1000"))
-
-    def __init__(self, master, lancer):
-        super().__init__(master)
+    def __init__(
+        self,
+        parent,
+        on_lancer: Callable[[Projectile], str | None],
+        nom_propose: str = "Projectile 1",
+    ) -> None:
+        # CTkToplevel (fenêtre secondaire) : https://customtkinter.tomschimansky.com/documentation/windows/toplevel
+        # CTkEntry (champ de saisie) : https://customtkinter.tomschimansky.com/documentation/widgets/entry
+        # placement grid : https://tkdocs.com/tutorial/grid.html
+        # Fenêtre secondaire rattachée à la fenêtre principale
+        super().__init__(parent)
+        # Titre de la fenêtre
         self.title("Lancer un projectile")
-        self.lancer = lancer  # fonction qui reçoit le nom et les nombres, et renvoie un message d'erreur ou None
-        self.entrees = {}
-        for ligne, (cle, libelle, defaut) in enumerate(self.CHAMPS):
-            texte(self, libelle).grid(row=ligne, column=0, padx=12, pady=3, sticky="w")
-            self.entrees[cle] = ctk.CTkEntry(self, width=160)
-            self.entrees[cle].insert(0, defaut)
-            self.entrees[cle].grid(row=ligne, column=1, padx=12, pady=3)
-        self.erreur = ctk.CTkLabel(self, text="", text_color="#FF6B6B", wraplength=300)
-        self.erreur.grid(row=len(self.CHAMPS), column=0, columnspan=2, padx=12)
-        bouton(self, "Lancer", self.valider).grid(row=len(self.CHAMPS) + 1, column=0, columnspan=2, pady=10)
-        self.after(100, self.grab_set)  # garde clavier et souris sur le formulaire une fois affiché
+        # Taille fixe
+        self.resizable(False, False)
+        # App.on_lancer
+        self._on_lancer = on_lancer
 
-    def valider(self):
-        """Vérifie les champs ; ferme la fenêtre si le projectile a été lancé, sinon affiche l'erreur."""
+        # (clé, titre affiché, valeur par défaut) de chaque champ ; z et vz pour la 3D
+        champs = [("nom", "Nom", nom_propose), ("x", "x (UA)", "1.5"), ("y", "y (UA)", "0"),
+                  ("z", "z (UA)", "0"), ("vx", "vx (UA/j)", "0"), ("vy", "vy (UA/j)", "0.014"),
+                  ("vz", "vz (UA/j)", "0"),
+                  ("masse", "Masse (M☉)", "1e-12"), ("duree_vie", "Durée de vie (j)", "1000"),
+                  ("couleur", "Couleur", "#FF66CC"), ("taille", "Taille (pt)", "3")]
+
+        # Champ de saisie de chaque clé
+        self.entrees: dict[str, ctk.CTkEntry] = {}
+        # Une ligne par champ : titre à gauche, saisie préremplie à droite
+        for i, (cle, titre, defaut) in enumerate(champs):
+            ctk.CTkLabel(self, text=titre, anchor="w").grid(row=i, column=0, sticky="w", padx=(14, 6), pady=3)
+            e = ctk.CTkEntry(self, width=160)
+            e.insert(0, defaut)
+            e.grid(row=i, column=1, padx=(0, 14), pady=3)
+            self.entrees[cle] = e
+
+        # Première ligne libre sous les champs
+        n = len(champs)
+        # Aide : vitesse d'une orbite circulaire à 1 UA
+        ctk.CTkLabel(self, text="Repère : vitesse circulaire à 1 UA ≈ 0,0172 UA/j", text_color="gray60",
+                     font=ctk.CTkFont(size=11)).grid(row=n, column=0, columnspan=2, padx=14, pady=(4, 0))
+        # Zone des erreurs en rouge, vide au départ
+        self.label_erreur = ctk.CTkLabel(self, text="", text_color="#FF6B6B", justify="left", wraplength=300)
+        self.label_erreur.grid(row=n + 1, column=0, columnspan=2, padx=14)
+        # Cadre des deux boutons, sous le formulaire
+        boutons = ctk.CTkFrame(self, fg_color="transparent")
+        boutons.grid(row=n + 2, column=0, columnspan=2, pady=(4, 12))
+        # Annuler ferme la fenêtre
+        ctk.CTkButton(boutons, text="Annuler", width=100, fg_color="gray40", command=self.annuler).pack(side="left", padx=6)
+        # Lancer valide puis transmet le projectile
+        ctk.CTkButton(boutons, text="Lancer", width=100, command=self._lancer).pack(side="left", padx=6)
+        # Entrée vaut Lancer, Échap vaut Annuler
+        self.bind("<Return>", lambda _e: self._lancer())
+        self.bind("<Escape>", lambda _e: self.annuler())
+        # Attend que la fenêtre soit affichée avant de la mettre devant
+        self.after(100, self._premier_plan)
+
+    def _premier_plan(self) -> None:
+        """Met la fenêtre devant la fenêtre principale et bloque celle-ci tant qu'elle est ouverte."""
+        # Au-dessus de la fenêtre principale
+        self.lift()
+        # Le clavier va dans le formulaire
+        self.focus_force()
+        # Bloque les clics sur la fenêtre principale tant que le formulaire est ouvert
+        self.grab_set()
+
+    def valider(self) -> Projectile | list[str]:
+        """
+        Construit le projectile à partir des champs.
+
+        :return: le projectile, ou la liste des erreurs
+        """
+        # numpy.isfinite (refuse inf et nan) : https://numpy.org/doc/stable/reference/generated/numpy.isfinite.html
+        # matplotlib.colors.is_color_like : https://matplotlib.org/stable/api/_as_gen/matplotlib.colors.is_color_like.html
+        # Toutes les erreurs trouvées, affichées ensemble
+        erreurs: list[str] = []
+        # Nombres lus, par clé
+        valeurs: dict[str, float] = {}
+        # Nom sans espaces autour
         nom = self.entrees["nom"].get().strip()
-        try:
-            # replace : accepte aussi la virgule décimale (1,5)
-            nombres = {cle: float(entree.get().replace(",", ".")) for cle, entree in self.entrees.items() if cle != "nom"}
-        except ValueError:
-            nombres = None
+        # Nom vide refusé
         if not nom:
-            erreur = "Le nom est obligatoire."
-        elif nombres is None:
-            erreur = "Position, vitesse, masse, rayon et durée de vie doivent être des nombres."
-        elif nombres["duree_vie"] <= 0:
-            erreur = "La durée de vie doit être strictement positive."
-        else:
-            erreur = self.lancer(nom, nombres)
+            erreurs.append("Le nom est obligatoire.")
+        # Tous les champs numériques
+        for cle, e in self.entrees.items():
+            # Le nom et la couleur sont du texte
+            if cle in ("nom", "couleur"):
+                continue
+            try:
+                # Virgule acceptée comme séparateur décimal
+                valeurs[cle] = float(e.get().replace(",", "."))
+                # float accepte « inf » et « nan » : on les refuse
+                if not np.isfinite(valeurs[cle]):
+                    raise ValueError
+            except ValueError:
+                erreurs.append(f"« {cle} » doit être un nombre.")
+        # Masse nulle permise, négative refusée
+        if valeurs.get("masse", 0) < 0:
+            erreurs.append("La masse doit être ≥ 0.")
+        # Durée de vie et taille strictement positives
+        for cle in ("duree_vie", "taille"):
+            if cle in valeurs and valeurs[cle] <= 0:
+                erreurs.append(f"« {cle} » doit être > 0.")
+        # Couleur : un nom (red) ou un code (#FF66CC) reconnu par matplotlib
+        couleur = self.entrees["couleur"].get().strip()
+        if not is_color_like(couleur):
+            erreurs.append(f"« {couleur} » n'est pas une couleur valide.")
+        # Au moins une erreur : on renvoie la liste au lieu d'un projectile
+        if erreurs:
+            return erreurs
+        # Tout est valide : position et vitesse en vecteurs numpy (x, y, z)
+        return Projectile(
+            nom=nom, masse=valeurs["masse"],
+            pos0=np.array([valeurs["x"], valeurs["y"], valeurs["z"]]),
+            vit0=np.array([valeurs["vx"], valeurs["vy"], valeurs["vz"]]),
+            duree_vie=valeurs["duree_vie"], couleur=couleur, taille=valeurs["taille"],
+        )
+
+    def _lancer(self) -> None:
+        """Bouton Lancer : valide les champs, puis transmet le projectile à la fenêtre principale."""
+        # Projectile ou liste d'erreurs
+        resultat = self.valider()
+        # Erreurs : affichées une par ligne, la fenêtre reste ouverte
+        if isinstance(resultat, list):
+            self.label_erreur.configure(text="\n".join(resultat))
+            return
+        # App ajoute le projectile et renvoie None ou un message
+        erreur = self._on_lancer(resultat)
+        # Refus de la Simulation, par exemple un nom déjà pris
         if erreur:
-            self.erreur.configure(text=erreur)
+            self.label_erreur.configure(text=erreur)
         else:
+            # Succès : ferme la fenêtre
             self.destroy()
 
-
-class FenetreSimulateur(ctk.CTk):
-    """
-    Fenêtre complète : barre du haut, objets à gauche, graphique au centre, projectile à droite, contrôles en bas.
-    CTk (fenêtre principale) : https://customtkinter.tomschimansky.com/documentation/windows/window
-    """
-
-    def __init__(self):
-        super().__init__()
-        self.title("Simulateur de projectiles spatiaux")
-        self.geometry("1400x800")
-        self.protocol("WM_DELETE_WINDOW", self.quit)  # NE PAS ENLEVER : ferme proprement la fenêtre
-
-        self.simulateur = Simulation()
-        self.barre_haut = BarreHaut(self, ouvrir=self.ouvrir_csv, enregistrer=self.enregistrer_csv,
-                                    lancer=lambda: FormulaireProjectile(self, self.lancer_projectile))
-        self.gestionnaire = GestionnaireObjets(self)
-        self.vue = VueGraphique(self)
-        self.details = DetailsProjectile(self, exporter=self.exporter_trajectoire)
-        self.barre_controle = BarreControle(self)
-
-        # sticky="nsew" : le panneau s'étire dans sa case ; columnspan=3 : la barre prend les 3 colonnes
-        self.barre_haut.grid(row=0, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
-        for colonne, panneau in enumerate((self.gestionnaire, self.vue, self.details)):
-            panneau.grid(row=1, column=colonne, sticky="nsew", padx=4, pady=4)
-        self.barre_controle.grid(row=2, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
-
-        # weight=1 : la ligne 1 et la colonne 1 (le graphique) grandissent avec la fenêtre
-        self.grid_rowconfigure(1, weight=1)
-        self.grid_columnconfigure(1, weight=1)
-
-        self.cache = {
-            "astres": [],
-            "projectiles": [],
-            "nom_fichier": "",
-            "t": 0.0
-        }
-
-    def afficher(self, astres=(), projectiles=(), nom_fichier: str = "Aucun fichier", t: float = 0.0,
-                 avec_cache: bool = False):
-        """
-        Remplit tous les panneaux avec les objets donnés.
-
-        Régénère également la cache avec les paramètres fournis.
-
-        :param avec_cache: Si True, rappelle la fonction en utilisant les paramètres en cache. À éviter si possible.
-        :param astres: Les astres fixes à afficher
-        :param projectiles: Les projectiles à afficher
-        :param nom_fichier: Nom du fichier
-        :param t: Le temps courant
-        """
-        if avec_cache:
-            self.afficher(
-                astres=self.cache["astres"],
-                projectiles=self.cache["projectiles"],
-                nom_fichier=self.cache["nom_fichier"],
-                t=self.cache["t"])
-        else:
-            self.barre_haut.afficher_fichier(nom_fichier, len(astres), len(projectiles))
-            self.gestionnaire.afficher(astres, projectiles)
-            self.vue.dessiner(astres, projectiles, t)
-            infos = {"État": projectiles[0].etat, "Masse (MT)": f"{projectiles[0].masse:g}"} if projectiles else None
-            self.details.afficher([projectile.nom for projectile in projectiles], infos)
-            self.barre_controle.afficher_temps(t)
-
-            # Cache
-            self.cache["astres"] = astres
-            self.cache["projectiles"] = projectiles
-            self.cache["nom_fichier"] = nom_fichier
-            self.cache["t"] = t
-
-    def charger(self, chemin: str):
-        """
-        Charge un CSV dans la simulation, calcule les trajectoires puis affiche le tout à t = 0.
-
-        :param chemin: Chemin du fichier CSV
-        """
-        self.simulateur.importer(chemin)
-        self.simulateur.recalculer()
-        # os.path.basename garde seulement le nom du fichier : https://docs.python.org/3/library/os.path.html
-        self.afficher(*self.simulateur.astres_et_projectiles, os.path.basename(chemin))
-        self.barre_controle.t = 0
-
-    def ouvrir_csv(self):
-        """Demande un fichier CSV et le charge dans la simulation."""
-        # askopenfilename renvoie le chemin choisi ("" si annulé)
-        # https://docs.python.org/3/library/dialog.html#tkinter.filedialog.askopenfilename
-        chemin = tk_fd.askopenfilename(filetypes=[("Fichiers CSV", "*.csv")], parent=self)
-        if not chemin:
-            return
-        try:
-            self.charger(chemin)
-        except (OSError, KeyError, ValueError) as erreur:  # OSError couvre FileNotFoundError et PermissionError
-            tk_msgbx.showerror("Le chargement a échoué !", str(erreur), parent=self)
-
-    def enregistrer_csv(self):
-        """Demande où enregistrer, puis écrit les astres et projectiles dans un CSV rechargeable."""
-        # asksaveasfilename : defaultextension ajoute .csv si oublié
-        # https://docs.python.org/3/library/dialog.html#tkinter.filedialog.asksaveasfilename
-        chemin = tk_fd.asksaveasfilename(defaultextension=".csv", filetypes=[("Fichiers CSV", "*.csv")], parent=self)
-        if not chemin:
-            return
-        try:
-            sauvegarder(self.simulateur, chemin)
-        except (OSError, ValueError) as erreur:
-            tk_msgbx.showerror("L'enregistrement a échoué !", str(erreur), parent=self)
-
-    def lancer_projectile(self, nom: str, n: dict):
-        """
-        Lance au temps actuel le projectile saisi dans le formulaire, avec une couleur choisie automatiquement.
-
-        :param nom: Nom du projectile
-        :param n: Nombres saisis (x0, y0, vx0, vy0, masse, rayon, duree_vie)
-        :return: Un message d'erreur, ou None si le projectile a été lancé
-        """
-        if not self.simulateur.astres:
-            return "Ouvrez d'abord un CSV qui contient des astres."
-        objets = self.simulateur.astres + self.simulateur.projectiles
-        if nom in [objet.nom for objet in objets]:
-            return f"Le nom « {nom} » est déjà utilisé."
-        couleur = couleur_aleatoire({objet.couleur for objet in objets})  # différente des couleurs déjà prises
-        try:
-            projectile = Projectile(nom, n["masse"], couleur, 0.5, n["rayon"], (n["x0"], n["y0"]), (n["vx0"], n["vy0"]),
-                                    self.barre_controle.t, n["duree_vie"])
-        except ValueError as erreur:  # masse ou rayon négatifs
-            return str(erreur)
-        self.simulateur.projectiles.append(projectile)
-        self.simulateur.recalculer()
-        self.afficher(*self.simulateur.astres_et_projectiles, self.cache["nom_fichier"], self.barre_controle.t)
-        return None
-
-    def exporter_trajectoire(self):
-        """Écrit la trajectoire du projectile choisi dans un CSV : une ligne par jour (t, x, y, vx, vy)."""
-        nom = self.details.choix.get()
-        projectile = next((p for p in self.simulateur.projectiles if p.nom == nom), None)
-        if projectile is None or len(projectile.historique) < 2:
-            tk_msgbx.showinfo("Exporter la trajectoire", "Aucune trajectoire calculée pour ce projectile.", parent=self)
-            return
-        chemin = tk_fd.asksaveasfilename(defaultextension=".csv", filetypes=[("Fichiers CSV", "*.csv")],
-                                         initialfile=f"trajectoire_{nom}.csv", parent=self)
-        if not chemin:
-            return
-        # Une ligne de l'historique par jour depuis l'apparition, d'où t = temps_apparition + numéro de ligne
-        # np.arange(n) donne 0, 1, ..., n-1 : https://numpy.org/doc/stable/reference/generated/numpy.arange.html
-        trajectoire = pd.DataFrame(projectile.historique, columns=["x", "y", "vx", "vy"])
-        trajectoire.insert(0, "t", projectile.temps_apparition + np.arange(len(trajectoire)))
-        try:
-            trajectoire.to_csv(chemin, index=False)
-        except OSError as erreur:
-            tk_msgbx.showerror("L'export a échoué !", str(erreur), parent=self)
-
-
-# Aperçu de l'interface : « python -m src.graphique » depuis la racine du projet
-if __name__ == "__main__":
-    fenetre = FenetreSimulateur()
-    fenetre.charger("donnees/systeme_solaire.csv")
-    fenetre.mainloop()
+    def annuler(self) -> None:
+        """Ferme la fenêtre sans rien lancer."""
+        # Ferme sans rien créer
+        self.destroy()

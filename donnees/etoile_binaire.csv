@@ -1,0 +1,5 @@
+type,nom,actif,masse,distance,periode,phase,x,y,vx,vy,duree_vie,rayon,taille,couleur,inclinaison,z,vz,excentricite,perihelie
+astre,Etoile A,1,1.0,0.5,258.3,0,,,,,,0.05,16,#FFB347,0.0,,,,
+astre,Etoile B,1,1.0,0.5,258.3,3.1416,,,,,,0.05,16,#9AC8FF,0.0,,,,
+astre,Planete,1,3e-06,4.0,2066.2,1.0,,,,,,0.03,7,#7ED957,0.0,,,,
+projectile,Comete,1,1e-12,,,,2.5,0,0,0.015386,3000,0,3,#FFFFFF,,0,0,,
